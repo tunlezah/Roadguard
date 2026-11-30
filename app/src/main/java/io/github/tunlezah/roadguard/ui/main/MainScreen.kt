@@ -82,6 +82,8 @@ fun MainScreen(
     onStopRecording: () -> Unit,
     onRequestPermissions: () -> Unit,
     modifier: Modifier = Modifier,
+    onSilenceReminder: () -> Unit = {},
+    onOpenLocationReminders: () -> Unit = {},
 ) {
     val window = rememberRoadguardWindowInfo()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -113,6 +115,12 @@ fun MainScreen(
                 compact = window.isCompactHeight,
                 onOpenStorage = onOpenStorage,
                 onOpenDiagnostics = onOpenDiagnostics,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ParkedReminderBanner(
+                reminder = state.reminder,
+                onSilence = onSilenceReminder,
+                onOpen = onOpenLocationReminders,
                 modifier = Modifier.fillMaxWidth(),
             )
 

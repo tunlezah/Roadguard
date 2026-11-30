@@ -1,6 +1,7 @@
 package io.github.tunlezah.roadguard.core
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import io.github.tunlezah.roadguard.RoadguardApplication
 import io.github.tunlezah.roadguard.camera.CameraOrientationTracker
@@ -19,6 +20,11 @@ import io.github.tunlezah.roadguard.overlay.OverlayComposer
 import io.github.tunlezah.roadguard.power.PowerMonitor
 import io.github.tunlezah.roadguard.recording.RecordingController
 import io.github.tunlezah.roadguard.recording.SessionJournal
+import io.github.tunlezah.roadguard.reminder.AudioTrackChimeOutputs
+import io.github.tunlezah.roadguard.reminder.ChimePlayer
+import io.github.tunlezah.roadguard.reminder.LocationReminderMonitor
+import io.github.tunlezah.roadguard.reminder.ReminderLocationRepository
+import io.github.tunlezah.roadguard.reminder.SystemAudioFocusGate
 import io.github.tunlezah.roadguard.settings.Settings
 import io.github.tunlezah.roadguard.settings.SettingsRepository
 import io.github.tunlezah.roadguard.storage.StorageManager
@@ -228,6 +234,34 @@ class RoadguardContainer(private val appContext: Context) {
         )
     }
 
+    /** The places where a location reminder plays; on-device only, like everything else here. */
+    val reminderLocations: ReminderLocationRepository by lazy {
+        ReminderLocationRepository(database.reminderLocations())
+    }
+
+    /**
+     * The location reminder. It only observes: the recorder's parking state, the location engine's
+     * fixes, the stored places and the settings. The recording service starts it when it attaches
+     * and stops it when it is destroyed, so it lives exactly as long as a recording session's
+     * service does -- and holds nothing of its own (no sensor, GNSS, wake lock or service) beyond
+     * a short audio track while a chime plays.
+     */
+    val locationReminders: LocationReminderMonitor by lazy {
+        LocationReminderMonitor(
+            scope = applicationScope,
+            recorder = recordingController.state,
+            location = locationEngine.state,
+            places = reminderLocations.locations,
+            settings = settings,
+            sound = ChimePlayer(
+                scope = applicationScope,
+                outputs = AudioTrackChimeOutputs(),
+                focus = SystemAudioFocusGate(appContext),
+            ),
+            elapsedRealtime = SystemClock::elapsedRealtime,
+        )
+    }
+
     val diagnosticsCollector: DiagnosticsCollector by lazy {
         DiagnosticsCollector(
             context = appContext,
@@ -244,6 +278,8 @@ class RoadguardContainer(private val appContext: Context) {
             reconcileReport = { lastReconcileReport },
             reconcileAtEpochMs = { lastReconcileAtEpochMs },
             settings = { settingsSnapshot() },
+            locationReminders = locationReminders,
+            reminderPlaces = { reminderLocations.all() },
         )
     }
 

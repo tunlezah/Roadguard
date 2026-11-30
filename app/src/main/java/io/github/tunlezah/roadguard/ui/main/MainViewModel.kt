@@ -11,6 +11,8 @@ import io.github.tunlezah.roadguard.location.LocationState
 import io.github.tunlezah.roadguard.map.InstalledMap
 import io.github.tunlezah.roadguard.map.MapInstallState
 import io.github.tunlezah.roadguard.recording.RecordingUiState
+import io.github.tunlezah.roadguard.reminder.ReminderIdleReason
+import io.github.tunlezah.roadguard.reminder.ReminderStatus
 import io.github.tunlezah.roadguard.settings.PreviewZoom
 import io.github.tunlezah.roadguard.settings.Settings
 import io.github.tunlezah.roadguard.storage.StorageAssessment
@@ -40,14 +42,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val state: StateFlow<MainUiState> = combine(
         container.settings,
-        container.recordingController.state,
+        combine(container.recordingController.state, container.locationReminders.status) { recording, reminder ->
+            recording to reminder
+        },
         container.locationEngine.state,
         combine(container.mapRepository.installState, container.mapRepository.activeMap) { install, active -> install to active },
         container.weatherRepository.state,
-    ) { settings, recording, location, map, weather ->
+    ) { settings, recorder, location, map, weather ->
+        val (recording, reminder) = recorder
         MainUiState(
             settings = settings,
             recording = recording,
+            reminder = reminder,
             location = location,
             mapInstall = map.first,
             activeMap = map.second,
@@ -74,6 +80,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun protectNow() = container.recordingController.protectNow()
+
+    /** Silences the location reminder until the car next parks. */
+    fun silenceReminder() {
+        container.locationReminders.silence()
+    }
 
     fun setPreviewSurfaceEnabled(enabled: Boolean) =
         container.recordingController.setPreviewEnabled(enabled)
@@ -104,6 +115,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 data class MainUiState(
     val settings: Settings = Settings(),
     val recording: RecordingUiState = RecordingUiState(),
+    /** The location reminder, so the screen can offer to silence it while it repeats. */
+    val reminder: ReminderStatus = ReminderStatus.Idle(ReminderIdleReason.NotParked),
     val location: LocationState = LocationState(),
     val mapInstall: MapInstallState = MapInstallState.NotInstalled,
     /** The map the pane shows: the most detailed installed one covering the vehicle. */

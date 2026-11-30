@@ -458,4 +458,33 @@ class SettingsValidationTest {
             assertWithMessage("preset %s", preset).that(clampedLoopBudget(preset)).isEqualTo(preset)
         }
     }
+
+    // ── Location reminders ────────────────────────────────────────────────────────────
+
+    @Test
+    fun `location reminders are on by default, every minute`() {
+        // On by default because nothing happens until the driver adds a place.
+        val defaults = Settings()
+        assertThat(defaults.locationRemindersEnabled).isTrue()
+        assertThat(defaults.reminderIntervalSeconds).isEqualTo(60)
+        assertThat(REMINDER_INTERVAL_OPTIONS).contains(defaults.reminderIntervalSeconds)
+    }
+
+    @Test
+    fun `every offered reminder interval survives validation unchanged`() {
+        REMINDER_INTERVAL_OPTIONS.forEach { seconds ->
+            assertThat(SettingsRepository.validate(Settings(reminderIntervalSeconds = seconds)).reminderIntervalSeconds)
+                .isEqualTo(seconds)
+        }
+    }
+
+    @Test
+    fun `validate keeps the reminder interval between a reminder and a nag`() {
+        fun clamped(seconds: Int) = SettingsRepository.validate(Settings(reminderIntervalSeconds = seconds)).reminderIntervalSeconds
+        assertThat(clamped(0)).isEqualTo(REMINDER_INTERVAL_SECONDS_RANGE.first)
+        assertThat(clamped(-60)).isEqualTo(REMINDER_INTERVAL_SECONDS_RANGE.first)
+        assertThat(clamped(5)).isEqualTo(15)
+        assertThat(clamped(45)).isEqualTo(45)
+        assertThat(clamped(24 * 3600)).isEqualTo(REMINDER_INTERVAL_SECONDS_RANGE.last)
+    }
 }

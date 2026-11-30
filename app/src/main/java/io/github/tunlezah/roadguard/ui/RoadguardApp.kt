@@ -24,6 +24,8 @@ import io.github.tunlezah.roadguard.ui.gallery.GalleryScreen
 import io.github.tunlezah.roadguard.ui.gallery.PlayerScreen
 import io.github.tunlezah.roadguard.ui.main.MainScreen
 import io.github.tunlezah.roadguard.ui.main.MainViewModel
+import io.github.tunlezah.roadguard.ui.reminders.LocationRemindersScreen
+import io.github.tunlezah.roadguard.ui.reminders.ReminderPlaceEditorScreen
 import io.github.tunlezah.roadguard.ui.settings.SettingsScreen
 import io.github.tunlezah.roadguard.ui.storage.StorageScreen
 
@@ -110,6 +112,8 @@ fun RoadguardApp(
                     onStartRecording = onStartRecording,
                     onStopRecording = onStopRecording,
                     onRequestPermissions = onRequestCorePermissions,
+                    onSilenceReminder = viewModel::silenceReminder,
+                    onOpenLocationReminders = { push(RoadguardDestination.LocationReminders) },
                 )
             }
 
@@ -118,6 +122,7 @@ fun RoadguardApp(
                 onOpenStorage = { push(RoadguardDestination.Storage) },
                 onOpenGallery = { push(RoadguardDestination.Gallery) },
                 onOpenDiagnostics = { push(RoadguardDestination.Diagnostics) },
+                onOpenLocationReminders = { push(RoadguardDestination.LocationReminders) },
                 onOpenPrivacy = { push(RoadguardDestination.About) },
                 onOpenAbout = { push(RoadguardDestination.About) },
             )
@@ -143,6 +148,17 @@ fun RoadguardApp(
 
             RoadguardDestination.About -> AboutScreen(onBack = ::pop)
 
+            RoadguardDestination.LocationReminders -> LocationRemindersScreen(
+                onBack = ::pop,
+                onAddPlace = { push(RoadguardDestination.ReminderPlaceEditor(placeId = null)) },
+                onEditPlace = { push(RoadguardDestination.ReminderPlaceEditor(placeId = it)) },
+            )
+
+            is RoadguardDestination.ReminderPlaceEditor -> ReminderPlaceEditorScreen(
+                placeId = destination.placeId,
+                onDone = ::pop,
+            )
+
             // The remaining declared destinations are covered by the single scrolling settings
             // screen; they exist in the sealed set so a future split does not have to touch callers.
             else -> SettingsScreen(
@@ -150,6 +166,7 @@ fun RoadguardApp(
                 onOpenStorage = { push(RoadguardDestination.Storage) },
                 onOpenGallery = { push(RoadguardDestination.Gallery) },
                 onOpenDiagnostics = { push(RoadguardDestination.Diagnostics) },
+                onOpenLocationReminders = { push(RoadguardDestination.LocationReminders) },
                 onOpenPrivacy = { push(RoadguardDestination.About) },
                 onOpenAbout = { push(RoadguardDestination.About) },
             )

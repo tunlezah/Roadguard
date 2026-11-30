@@ -216,3 +216,30 @@ interface TripDao {
     @Query("DELETE FROM trips WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
+
+@Dao
+interface ReminderLocationDao {
+
+    /** Every place, alphabetically, so the list does not reshuffle when one is toggled. */
+    @Query("SELECT * FROM reminder_locations ORDER BY name COLLATE NOCASE ASC, id ASC")
+    fun observeAll(): Flow<List<ReminderLocationEntity>>
+
+    @Query("SELECT * FROM reminder_locations ORDER BY name COLLATE NOCASE ASC, id ASC")
+    suspend fun all(): List<ReminderLocationEntity>
+
+    @Query("SELECT * FROM reminder_locations WHERE id = :id")
+    suspend fun byId(id: Long): ReminderLocationEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insert(location: ReminderLocationEntity): Long
+
+    /** @return the number of rows changed: 0 when the place has been deleted meanwhile. */
+    @Update
+    suspend fun update(location: ReminderLocationEntity): Int
+
+    @Query("UPDATE reminder_locations SET enabled = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: Long, enabled: Boolean): Int
+
+    @Query("DELETE FROM reminder_locations WHERE id = :id")
+    suspend fun delete(id: Long): Int
+}

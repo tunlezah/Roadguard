@@ -101,6 +101,18 @@ data class Settings(
      */
     val parkedWatchMinutes: Int = 30,
 
+    // ── Location reminders ─────────────────────────────────────────────────────────
+    /**
+     * Play a gentle chime while the car is parked at one of the driver's reminder places, so they
+     * remember to switch Roadguard off. On by default because it does nothing until a place has
+     * been added. Depends on [pauseWhenParked]: "parked" is that feature's verdict. See
+     * [io.github.tunlezah.roadguard.reminder.LocationReminderEngine].
+     */
+    val locationRemindersEnabled: Boolean = true,
+
+    /** How long between one reminder chime and the next, while the car stays parked there. */
+    val reminderIntervalSeconds: Int = 60,
+
     // ── Weather (optional; see docs/research/weather-australia.md) ─────────────────
     val weatherEnabled: Boolean = false,
 
@@ -270,3 +282,13 @@ val PARKED_WATCH_MINUTES_RANGE: IntRange = 5..60
 
 /** The watch period is offered in steps of this many minutes. */
 const val PARKED_WATCH_STEP_MINUTES: Int = 5
+
+/** How often a location reminder repeats, in seconds: the choices offered in the settings. */
+val REMINDER_INTERVAL_OPTIONS: List<Int> = listOf(30, 60, 120, 300)
+
+/**
+ * The bounds a stored reminder interval is clamped to. Not below fifteen seconds -- a chime that
+ * repeats faster than that is an alarm, not a reminder -- and not above ten minutes, beyond which a
+ * driver could well have gone before it sounds again.
+ */
+val REMINDER_INTERVAL_SECONDS_RANGE: IntRange = 15..600

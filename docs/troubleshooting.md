@@ -116,6 +116,33 @@ motion sensor, GNSS speed, or a GNSS position more than drift explains. These th
 been measured in a car yet (`docs/testing.md` §5.6); the figures Diagnostics shows are exactly
 what would tune them.
 
+### The location reminder does not sound
+
+The reminder plays only when **both** of these hold, and Diagnostics → *Location reminders* says
+which one does not:
+
+* **Roadguard has paused recording because the car is parked.** The reminder is tied to *Pause
+  recording when parked* (Settings → Power). With that off, the car is never judged parked and no
+  reminder plays; with it on, the chime starts after the *Pause after* time -- ten minutes by
+  default. Lower it (five minutes at the least) for the reminder to sound sooner.
+* **GPS places the parked car inside an enabled place.** "No GPS fix sharp and recent enough"
+  means no fix within 30 m accuracy was taken while the car stood still -- typical of an
+  underground car park or a garage. A larger radius does not help with that; a fix does. If the app
+  is open on screen, its own GPS claim may produce one, and the reminder starts when it does.
+
+Also check that reminders are switched on, that the place's own switch is on, and that the media
+volume is up: the chime plays at **media volume**, like a navigation prompt, so it is heard on a
+phone set to vibrate but not with media muted. It is skipped while a call is in progress.
+
+**It stopped by itself.** It stops when the car moves off, when you silence it, when the place is
+switched off or deleted, and when Roadguard switches itself off after the parked watch period. It
+does not keep Roadguard running to go on reminding.
+
+**It sounds at the wrong place.** The places and their circles are on the map at the top of the
+*Location reminders* screen. Where circles overlap, the one whose centre is nearest the car is
+used. GPS can be tens of metres out near tall buildings; a radius of 50 m or more is the most
+dependable.
+
 ### The battery went flat while recording
 
 At 3 % (not charging) Roadguard stops recording on purpose and closes the clip in progress

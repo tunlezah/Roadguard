@@ -111,6 +111,7 @@ Everything lives under `Android/data/io.github.tunlezah.roadguard/files/`.
 | GPS in video metadata | `.mp4` metadata | the GPS storage setting |
 | GPX tracks | `tracks/*.gpx` | the "Save a GPX track of each trip" switch, **on** by default; one file per trip, deleted with the trip's last clip |
 | Trip names | Room database | derived on the phone from the offline map's place names; no lookup ever leaves the device |
+| Location reminder places | Room database | added, edited and deleted on the *Location reminders* screen; a name, a centre and a radius, chosen on the offline map |
 | Segment and event index | Room database | deleted with the app |
 | Settings | DataStore | deleted with the app |
 | Diagnostics exports | `diagnostics/` | only created when you export one |
@@ -124,6 +125,15 @@ track is what lets a drive be opened in a map app afterwards. It is written only
 on, stays in Roadguard's own folder, and is deleted with the trip's last clip. Trip names
 ("Harrison → Braddon") are looked up in the offline map archive already on the phone — the same
 file the moving map draws — so naming a trip contacts nothing.
+
+**Location reminder places** are the one place Roadguard stores locations you chose rather than
+ones it recorded -- typically home and work. They are picked by moving the offline map, never by
+typing an address, so nothing is geocoded or looked up anywhere; they sit in the app's own
+database, which is excluded from cloud backup and device transfer like everything else
+(`res/xml/data_extraction_rules.xml`); deciding whether the car is parked at one reads the fixes the
+location engine already has and asks GNSS for nothing more; and the Diagnostics report's section
+on reminders deliberately leaves out their coordinates and names. Deleting a place deletes its
+row.
 
 Uninstalling Roadguard deletes all of it. That is the flip side of using app-specific storage,
 and it means "how do I remove everything" has a one-step answer — but also that you must export
@@ -146,7 +156,8 @@ anything you want to keep first. The app says so.
 
 The Diagnostics screen can export a text report for troubleshooting. It contains device model,
 Android version, camera and encoder capabilities, thermal readings, storage figures, the active
-recording profile and recent recorder events. Every value carries a provenance tag
+recording profile and recent recorder events. Its location reminder section gives counts and
+distances only -- never the places' coordinates or names. Every value carries a provenance tag
 (`[measured]`, `[inferred]`, `[simulated]`, `[not reported]`) so nothing in it can be
 misread.
 

@@ -60,8 +60,64 @@ class RoadguardMigrationTest {
     }
 
     @Test
+    fun `migrating from 2 to 3 keeps every clip and trip and adds an empty reminder-places table`() {
+        helper.createDatabase(NAME, 2).use { v2 ->
+            v2.execSQL(
+                "INSERT INTO trips (startedAtEpochMs, endedAtEpochMs, state, namesResolved, trackPointCount, " +
+                    "distanceMetres) VALUES (1789978324000, 1789979224000, 'Closed', 1, 120, 9400)",
+            )
+            v2.execSQL(
+                "INSERT INTO segments (fileName, bucket, startedAtEpochMs, durationMs, sizeBytes, widthPx, heightPx, " +
+                    "rotationDegrees, codec, bitrateBps, frameRate, hasAudio, cameraFacing, profileLabel, isProtected, " +
+                    "protectionReason, eventId, isComplete, startLatitude, startLongitude, tripId) VALUES " +
+                    "('RG_20260919-081204_000001.mp4', 'protected', 1789978324000, 180000, 212000000, 1920, 1080, " +
+                    "90, 'video/avc', 12000000, 30, 0, 'Rear', 'FHD 1080p30', 1, 'event 41', 41, 1, -35.1991, 149.1561, 1)",
+            )
+        }
+
+        val v3 = helper.runMigrationsAndValidate(NAME, 3, true, RoadguardMigrations.MIGRATION_2_3)
+
+        v3.query("SELECT fileName, isProtected, tripId FROM segments").use { cursor ->
+            assertThat(cursor.count).isEqualTo(1)
+            assertThat(cursor.moveToFirst()).isTrue()
+            assertThat(cursor.getString(0)).isEqualTo("RG_20260919-081204_000001.mp4")
+            assertThat(cursor.getInt(1)).isEqualTo(1)
+            assertThat(cursor.getLong(2)).isEqualTo(1L)
+        }
+        v3.query("SELECT COUNT(*) FROM trips").use { cursor ->
+            assertThat(cursor.moveToFirst()).isTrue()
+            assertThat(cursor.getInt(0)).isEqualTo(1)
+        }
+        v3.query("SELECT COUNT(*) FROM reminder_locations").use { cursor ->
+            assertThat(cursor.moveToFirst()).isTrue()
+            assertThat(cursor.getInt(0)).isEqualTo(0)
+        }
+        // The new table takes a place exactly as the entity writes one.
+        v3.execSQL(
+            "INSERT INTO reminder_locations (name, latitude, longitude, radiusMetres, enabled) " +
+                "VALUES ('Home', -35.2809, 149.13, 100, 1)",
+        )
+        v3.query("SELECT id, name, radiusMetres, enabled FROM reminder_locations").use { cursor ->
+            assertThat(cursor.moveToFirst()).isTrue()
+            assertThat(cursor.getLong(0)).isGreaterThan(0L)
+            assertThat(cursor.getString(1)).isEqualTo("Home")
+            assertThat(cursor.getInt(2)).isEqualTo(100)
+            assertThat(cursor.getInt(3)).isEqualTo(1)
+        }
+        v3.close()
+    }
+
+    @Test
+    fun `a version 1 index migrates all the way to the current schema`() {
+        helper.createDatabase(NAME, 1).close()
+        helper.runMigrationsAndValidate(NAME, 3, true, *RoadguardMigrations.ALL).close()
+    }
+
+    @Test
     fun `the migration list covers every version step`() {
-        assertThat(RoadguardMigrations.ALL.map { it.startVersion to it.endVersion }).containsExactly(1 to 2)
+        assertThat(RoadguardMigrations.ALL.map { it.startVersion to it.endVersion })
+            .containsExactly(1 to 2, 2 to 3)
+            .inOrder()
     }
 
     private companion object {

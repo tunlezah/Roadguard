@@ -15,13 +15,13 @@
 ./gradlew :app:testDebugUnitTest
 ```
 
-**744 tests. 0 failures. 0 errors. 0 skipped.** About 50 seconds of test execution on a warm
+**919 tests. 0 failures. 0 errors. 0 skipped.** About 50 seconds of test execution on a warm
 build.
 
 | Suite | Tests | What it holds in place |
 | --- | --- | --- |
 | `RecordingProfileSelectorTest` | 54 | The whole Auto decision table: tier ceilings, thermal step-down, camera and encoder support, frame-rate caps, bitrate scaling, dual-camera and stabilisation gating, and the rationale strings; the battery-safe 720p30 ceiling; and the safe fallbacks a refused camera configuration drops to |
-| `SettingsValidationTest` | 38 | Every numeric setting clamps; no persisted value can put the recorder in an impossible state; the removed GPS modes map onto today's two settings; parking never below five minutes, its watch never above an hour |
+| `SettingsValidationTest` | 41 | Every numeric setting clamps; no persisted value can put the recorder in an impossible state; the removed GPS modes map onto today's two settings; parking never below five minutes, its watch never above an hour; the location reminder's interval between 15 s and 10 min |
 | `StorageBudgetTest` | 32 | Reserve arithmetic at both bounds, trim trigger and target, `keepNewest`, protected exclusion, zero and pathological budgets |
 | `ThermalPolicyTest` | 25 | Immediate escalation, the 90 s de-escalation hold, single-step descent, signal priority, battery fallback only when nothing better exists |
 | `ProtectionPlannerTest` | 25 | Overlap-not-containment, boundary-straddling events claiming both segments, in-progress segments counting only to *now*, crash-interrupted recovery |
@@ -35,7 +35,7 @@ build.
 | `RecordingControllerStopTest` | 5 | A user-initiated stop settles on *Idle*, never parking in the transient *Stopping* state; a second stop is harmless; a Stop pressed straight after Start wins; a start with no recording service fails visibly; a shutdown with nothing recording changes nothing |
 | `PowerPolicyTest` | 24 | The low-battery stop and its charging exemption, the power-connect and disconnect behaviours, when battery-safe mode applies, that it only ever tightens the thermal plan and leaves the overlay alone, and the one-minute debounce against a flickering charger |
 | `RecoveryPolicyTest` | 16 | Recovery never gives up: the fast-then-slow retry schedule, forced rebinds, the five-minute wake-lock budget, the 30-second alert, and what each kind of failure asks for |
-| `RecordingNotificationContentTest` | 11 | What the recording notification says and offers in every state, including *reconnecting*, *stopped* and *parked*, the quiet notice when a parked session switches off, and that progress alone never re-posts it |
+| `RecordingNotificationContentTest` | 15 | What the recording notification says and offers in every state, including *reconnecting*, *stopped* and *parked*, the quiet notice when a parked session switches off, that progress alone never re-posts it, and -- parked at a reminder place -- the place's name and a *Silence reminder* action |
 | `RecordingUiStateTest` | 8 | When the wake lock is held (until the last file is closed, and through the parked watch), when a session counts as active, and when Protect is offered |
 | `StillnessTrackerTest` | 17 | When the vehicle is *verifiably* still: no motion data is never still, nor are the first seconds of a drive; a door or a gust does not restart the count, an engine left running does; GNSS speed and position veto only on consecutive fixes, inside an accuracy-scaled radius |
 | `MovementWatchTest` | 12 | When a parked recording comes back: a cradled phone shaken like a moving car trips it in seconds; lying flat, walking, a turning hand, a door or sensor noise do not; GNSS at driving pace does, whatever the pose |
@@ -64,7 +64,17 @@ build.
 | `TripNamingTest` | 9 | Suburbs by default, cities between cities, towns alone in the country, loops, unknown ends and the time-based fallback |
 | `TrackPointFilterTest` | 8 | Five-metre movement, the 30 s stationary heartbeat that counts no distance, poor fixes ignored |
 | `RouteSketchTest` | 4 | Track points fitted into the unit square with their real proportions |
-| `RoadguardMigrationTest` | 2 | The 1→2 migration validated against the exported schemas, keeping an existing clip and adding the trip columns |
+| `RoadguardMigrationTest` | 4 | The 1→2 and 2→3 migrations validated against the exported schemas, keeping existing clips and trips, adding the trip columns and then the reminder-places table, and 1→3 in one go |
+| `LocationReminderEngineTest` | 42 | When a location reminder plays: only parked **and** inside an enabled place -- never driving through one; fixes too vague, stale, cached or moving ignored; a sharp fix from before the car stopped not used; GNSS released after parking still reminding from the last reliable fix; the boundary inclusive; hysteresis against drift; overlapping places choosing the closest centre, then the lower id, and still one chime per interval; the interval, silencing, re-arming on the next park, and stopping at once when the car moves or a place is disabled, deleted or moved |
+| `LocationReminderMonitorTest` | 18 | The reminder through the whole parking lifecycle on a virtual clock: recording, parking with GNSS released and nothing on screen, chimes on schedule, moving off, parking again, silencing, switching off, and the extended-parking shutdown ending the reminder and releasing the sound; an older service instance cannot stop a newer one's monitor |
+| `ReminderLocationRepositoryTest` | 14 | **Robolectric**, a real Room database on a file. Creating, editing, deleting, enabling and disabling places; invalid radii, names and positions refused before they reach the disk; places and deletions surviving the database being closed and reopened; and after such a restart, the reminder playing at a place saved before it |
+| `ReminderLocationValidationTest` | 11 | The radius presets and limits, names normalised and bounded, positions on the globe, every problem reported |
+| `ParkedPositionEstimatorTest` | 11 | The parked position is the sharpest fix since the still period began; only a strictly sharper fix replaces it while parked; nothing carries over to the next stop; memory bounded; the GNSS thresholds are parking's own |
+| `ReminderGeometryTest` | 9 | Distances, the inclusive boundary to the millimetre, destination points and drawn circles on the radius, the antimeridian |
+| `ChimeSynthTest` | 7 | The chime as numbers: about two seconds, peaking 10 dB below full scale, starting and ending in silence, three distinct decaying dings at a moderate pitch, deterministic |
+| `ChimePlayerTest` | 11 | One sequence at a time; each output and the audio focus released when a sequence ends, is stopped, or loses focus to a call; nothing played without focus; the sound synthesised only when first needed |
+| `ReminderUiModelTest` | 17 | **Robolectric** (for `org.json`). The editor's draft, the words the screens use, well-formed GeoJSON for circles and labels -- including a name with quotes, backslashes and control characters -- and the map framing |
+| `LocationRemindersUiTest` | 26 | **Compose UI.** The places list -- names, radii, on/off, edit -- delete asking first and cancelling cleanly, the empty state, the reminder settings and the reasons reminders cannot work, the live status with *Silence*, the editor's radius presets, custom radius and validation, and the driving screen's reminder banner |
 | `PmtilesArchiveTest` | 18 | PMTiles v3 header parsing, and rejection of wrong-schema, raster, truncated, unsupported-version and too-coarse archives — each with a stated reason |
 | `MapAssetTest` | 12 | The shipped styles and map catalogue: the style/installer source-layer contract, asset-only glyphs and sprites, the layer budget, day/night structural parity, and every catalogue entry's size, zoom, URL and licence |
 | `ThemeUiTest` | 11 | **Compose UI.** All four themes; OLED being true black in every surface role and still true black under dynamic colour |
@@ -85,7 +95,7 @@ all answered by code that is exhaustively exercised on every push.
 
 ## 3. Compose UI tests that run on the JVM
 
-83 of the 675 are real Compose UI tests: they compose the production composables, read the
+112 of the 919 are real Compose UI tests: they compose the production composables, read the
 semantics tree, and perform clicks. They live in `src/test` under Robolectric rather than in
 `src/androidTest`, which is a deliberate trade:
 
@@ -96,7 +106,9 @@ tests.
 
 **What it costs.** Robolectric draws nothing. There are no real font metrics, no real pixels, no
 real gesture timing and no GPU. So these tests verify **semantics, structure and behaviour**, not
-appearance. A layout could be visually broken and still pass.
+appearance. A layout could be visually broken and still pass. MapLibre's native map cannot run
+here at all, which is why the location reminder screens take their map as a slot: the tests
+compose everything around it, and the map's own behaviour is in the manual plan (§6.12).
 
 Three specification requirements are pinned by these tests in particular:
 
@@ -200,6 +212,16 @@ the camera may reopen it from the background after half an hour parked (the rese
 §2 of `docs/research/android-platform-restrictions.md`), and that the parked watch's wake lock
 keeps the accelerometer flowing once the phone has dropped into Doze. The Diagnostics *Parking*
 section shows the live evidence for tuning, and §6.11 below is the test plan.
+
+### 5.7 Location reminders have not been heard
+
+The decision logic, persistence and lifecycle are tested on the JVM; nothing about the sound has
+been checked by a person or a device. Unverified: that the chime is pleasant and audible in a
+car at a typical media volume; that `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` plays on vibrate and
+routes to a connected car as described; that audio focus is granted to a parked session's
+foreground service with the screen off on Android 15 and 16; that a chime scheduled with the
+screen off plays on time under the parked watch's wake lock; and that the map picker's centre
+marker sits exactly over the camera target MapLibre reports. §6.12 is the test plan.
 
 ## 6. Manual test plan for someone with a device
 
@@ -357,6 +379,29 @@ In priority order. Items 1–4 are the ones that would find a real bug fastest.
     under five minutes, and none by default in under ten.
 55. Park in an underground car park, where there is no GNSS fix. Expect it to park all the same,
     on the accelerometer alone.
+
+### 6.12 Location reminders
+
+56. Add *Home* on the map with a 100 m radius. Record, drive home, park in the driveway and leave
+    the phone in its cradle. Expect the three-ding chime when the status turns *Parked* (ten
+    minutes by default; set *Pause after* to five to test faster), then once a minute, screen on
+    or off. The notification names Home and offers *Silence reminder*.
+57. Tap *Silence reminder* on the lock screen. Expect silence for the rest of the stop; drive
+    round the block and park again, and expect the chime again.
+58. Drive slowly through Home's circle without stopping, and wait at a red light inside it.
+    Expect nothing.
+59. Park at Home with music playing over Bluetooth to the car, then with the phone on vibrate,
+    then during a phone call. Expect the music to dip for the chime, the chime to sound on
+    vibrate, and nothing during the call.
+60. While it is chiming, drive off. Expect the chime to stop within seconds of recording resuming.
+61. While it is chiming, switch the place off, then delete a second place you are inside, then
+    switch reminders off: each should stop it at once.
+62. Park at Home and wait out the watch period. Expect the chime to stop when Roadguard switches
+    itself off, and `adb shell dumpsys audio` to show no Roadguard track or focus afterwards.
+63. Park in an underground car park inside a place's circle. Expect no chime, and Diagnostics →
+    *Location reminders* to say no sharp fix was available.
+64. Edit a place: move the map, change the radius to *Custom* 75 m. Expect the circle to follow
+    the marker as you pan, and the list and overview map to show the new position after saving.
 
 ## 7. How to add a test
 

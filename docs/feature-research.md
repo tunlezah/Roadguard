@@ -40,6 +40,7 @@ of Roadguard's defaults come from**.
 | Power-event actions | start on power connected; four choices on disconnect |
 | Battery-safe threshold | reduce work below 15 % |
 | Pause when parked | **on by default**: pauses after 10 min verifiably still, resumes by itself on moving off, switches off after a further 30 min; see `docs/architecture.md` §3.4 |
+| Location reminders | a gentle chime while parked at places chosen on the offline map, as a reminder to switch Roadguard off; triggered by parking's own verdict, see `docs/architecture.md` §3.5 |
 | Microphone recording | **off by default**, permission requested only when enabled |
 | Preview zoom | display-only, 1.0×–2.0×, default Auto |
 | Recording zoom | separate, default 1.0×, warns about lost field of view |
@@ -135,6 +136,10 @@ Storage screen reports a *measured* rate instead.
 | Pause when parked | On | product owner's decision: a parked car's footage is rarely worth a battery and a loop's worth of storage |
 | Pause after | 10 min still | product owner's decision; never below 5 min, so a long red light or a level crossing cannot pause a recording |
 | Watch for movement | 30 min | product owner's decision; capped at an hour because the watch holds a wake lock. The stillness and movement thresholds are reasoned, unmeasured starting points, see `docs/architecture.md` §3.4 |
+| Location reminders | On | product owner's request; does nothing until a place is added |
+| Reminder repeats every | 60 s | product owner's suggestion; 30 s – 5 min offered, 15 s – 10 min accepted |
+| Reminder radius | 100 m (presets 25 – 300 m, custom 20 – 2,000 m) | presets from the product owner; the 20 m floor is reasoned from the 30 m GPS accuracy the reminder accepts, and 50 m+ is recommended in the editor |
+| Reminder sound | three 880 Hz dings, ~10 dB below full scale, at media volume | reasoned: a seatbelt-style chime that is heard on a phone set to vibrate and is not an alarm, see `docs/architecture.md` §3.5 |
 | Map follows vehicle | On | reasoned |
 | North-up | Off | reasoned: heading-up is easier to read while driving |
 | Auto-download map | On | specification (§16–18) — *"Do NOT assume the user will add map files"* |

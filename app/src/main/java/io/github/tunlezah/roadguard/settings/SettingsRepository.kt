@@ -103,6 +103,9 @@ class SettingsRepository(private val context: Context) {
         val PARK_AFTER_MINUTES = intPreferencesKey("park_after_minutes")
         val PARKED_WATCH_MINUTES = intPreferencesKey("parked_watch_minutes")
 
+        val LOCATION_REMINDERS = booleanPreferencesKey("location_reminders")
+        val REMINDER_INTERVAL = intPreferencesKey("reminder_interval_seconds")
+
         val WEATHER_ENABLED = booleanPreferencesKey("weather_enabled")
 
         val MAP_FOLLOWS = booleanPreferencesKey("map_follows_vehicle")
@@ -159,6 +162,8 @@ class SettingsRepository(private val context: Context) {
             pauseWhenParked = this[Keys.PAUSE_WHEN_PARKED] ?: defaults.pauseWhenParked,
             parkAfterMinutes = this[Keys.PARK_AFTER_MINUTES] ?: defaults.parkAfterMinutes,
             parkedWatchMinutes = this[Keys.PARKED_WATCH_MINUTES] ?: defaults.parkedWatchMinutes,
+            locationRemindersEnabled = this[Keys.LOCATION_REMINDERS] ?: defaults.locationRemindersEnabled,
+            reminderIntervalSeconds = this[Keys.REMINDER_INTERVAL] ?: defaults.reminderIntervalSeconds,
             weatherEnabled = this[Keys.WEATHER_ENABLED] ?: defaults.weatherEnabled,
             mapFollowsVehicle = this[Keys.MAP_FOLLOWS] ?: defaults.mapFollowsVehicle,
             mapNorthUp = this[Keys.MAP_NORTH_UP] ?: defaults.mapNorthUp,
@@ -210,6 +215,8 @@ class SettingsRepository(private val context: Context) {
         preferences[Keys.PAUSE_WHEN_PARKED] = pauseWhenParked
         preferences[Keys.PARK_AFTER_MINUTES] = parkAfterMinutes
         preferences[Keys.PARKED_WATCH_MINUTES] = parkedWatchMinutes
+        preferences[Keys.LOCATION_REMINDERS] = locationRemindersEnabled
+        preferences[Keys.REMINDER_INTERVAL] = reminderIntervalSeconds
         preferences[Keys.WEATHER_ENABLED] = weatherEnabled
         preferences[Keys.MAP_FOLLOWS] = mapFollowsVehicle
         preferences[Keys.MAP_NORTH_UP] = mapNorthUp
@@ -263,6 +270,10 @@ class SettingsRepository(private val context: Context) {
             parkedWatchMinutes = settings.parkedWatchMinutes.coerceIn(
                 PARKED_WATCH_MINUTES_RANGE.first,
                 PARKED_WATCH_MINUTES_RANGE.last,
+            ),
+            reminderIntervalSeconds = settings.reminderIntervalSeconds.coerceIn(
+                REMINDER_INTERVAL_SECONDS_RANGE.first,
+                REMINDER_INTERVAL_SECONDS_RANGE.last,
             ),
         )
     }
