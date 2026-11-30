@@ -14,6 +14,9 @@ import io.github.tunlezah.roadguard.map.MapRepository
 import io.github.tunlezah.roadguard.power.PowerMonitor
 import io.github.tunlezah.roadguard.recording.RecorderStatus
 import io.github.tunlezah.roadguard.recording.RecordingController
+import io.github.tunlezah.roadguard.reminder.LocationReminderMonitor
+import io.github.tunlezah.roadguard.reminder.ReminderLocation
+import io.github.tunlezah.roadguard.reminder.ReminderStatus
 import io.github.tunlezah.roadguard.settings.Settings
 import io.github.tunlezah.roadguard.storage.StorageManager
 import io.github.tunlezah.roadguard.storage.Mp4Inspector
@@ -53,6 +56,8 @@ class DiagnosticsCollector(
     private val reconcileReport: () -> ReconcileReport?,
     private val reconcileAtEpochMs: () -> Long?,
     private val settings: () -> Settings = { Settings() },
+    private val locationReminders: LocationReminderMonitor? = null,
+    private val reminderPlaces: suspend () -> List<ReminderLocation> = { emptyList() },
 ) {
 
     suspend fun collect(): DiagnosticsSnapshot = withContext(Dispatchers.IO) {
@@ -65,6 +70,7 @@ class DiagnosticsCollector(
                 cameraSection(),
                 recordingSection(),
                 parkingSection(),
+                locationRemindersSection(),
                 thermalSection(),
                 storageSection(),
                 reconciliationSection(),
@@ -731,6 +737,62 @@ class DiagnosticsCollector(
     }
 
     /** Like [formatDuration], but to the second while under an hour: stillness is counted in seconds. */
+    /**
+     * Why a location reminder is, or is not, sounding. Deliberately free of coordinates and place
+     * names: a report is something a driver may share, and where they live is not part of it.
+     */
+    private suspend fun locationRemindersSection(): DiagnosticsSection {
+        val settings = settings()
+        val places = runCatching { reminderPlaces() }.getOrDefault(emptyList())
+        val monitor = locationReminders
+        val now = SystemClock.elapsedRealtime()
+        return DiagnosticsSection(
+            "Location reminders",
+            buildList {
+                add(
+                    DiagnosticsEntry(
+                        "Reminders",
+                        if (settings.locationRemindersEnabled) "on, every ${settings.reminderIntervalSeconds} s" else "off",
+                    ),
+                )
+                add(DiagnosticsEntry("Places", "${places.size} (${places.count { it.enabled }} enabled)"))
+                if (settings.locationRemindersEnabled && places.any { it.enabled } && !settings.pauseWhenParked) {
+                    add(
+                        DiagnosticsEntry(
+                            "Parking",
+                            "pausing when parked is off, so the car is never judged parked and no reminder plays",
+                            severity = EntrySeverity.Warning,
+                        ),
+                    )
+                }
+                if (monitor != null) {
+                    add(
+                        DiagnosticsEntry(
+                            "Status",
+                            when (val status = monitor.status.value) {
+                                is ReminderStatus.Reminding ->
+                                    "reminding: parked ${status.match.distanceMetres.toInt()} m from a place's centre"
+                                is ReminderStatus.Silenced -> "silenced for this stop"
+                                is ReminderStatus.Idle -> "quiet: ${status.reason.description}"
+                            },
+                            Provenance.Measured,
+                        ),
+                    )
+                    monitor.parkedFix?.let { fix ->
+                        add(
+                            DiagnosticsEntry(
+                                "Parked position",
+                                String.format(Locale.ROOT, "accurate to %.0f m, fixed %s ago", fix.accuracyMetres, formatElapsed(now - fix.takenAtMs)),
+                                Provenance.Measured,
+                            ),
+                        )
+                    }
+                    monitor.lastChimeOutcome?.let { add(DiagnosticsEntry("Last chime", it.name, Provenance.Measured)) }
+                }
+            },
+        )
+    }
+
     private fun formatElapsed(milliseconds: Long): String {
         val seconds = milliseconds.coerceAtLeast(0L) / 1000
         return if (seconds >= 3600) formatDuration(seconds) else "${seconds / 60}m ${seconds % 60}s"

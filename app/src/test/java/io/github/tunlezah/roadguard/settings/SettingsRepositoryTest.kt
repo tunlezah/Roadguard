@@ -165,6 +165,8 @@ class SettingsRepositoryTest {
             pauseWhenParked = false,
             parkAfterMinutes = 20,
             parkedWatchMinutes = 45,
+            locationRemindersEnabled = false,
+            reminderIntervalSeconds = 120,
             weatherEnabled = true,
             mapFollowsVehicle = false,
             mapNorthUp = true,
@@ -194,6 +196,7 @@ class SettingsRepositoryTest {
             powerDisconnectStopDelaySeconds = -5,
             parkAfterMinutes = 0,
             parkedWatchMinutes = 10_000,
+            reminderIntervalSeconds = 1,
         )
         // The value type itself does no clamping, so anything clamped below came from the
         // repository...
@@ -214,6 +217,7 @@ class SettingsRepositoryTest {
         assertThat(stored.powerDisconnectStopDelaySeconds).isEqualTo(0)
         assertThat(stored.parkAfterMinutes).isEqualTo(PARK_AFTER_MINUTES_RANGE.first)
         assertThat(stored.parkedWatchMinutes).isEqualTo(PARKED_WATCH_MINUTES_RANGE.last)
+        assertThat(stored.reminderIntervalSeconds).isEqualTo(REMINDER_INTERVAL_SECONDS_RANGE.first)
         assertThat(stored).isEqualTo(SettingsRepository.validate(hostile))
     }
 

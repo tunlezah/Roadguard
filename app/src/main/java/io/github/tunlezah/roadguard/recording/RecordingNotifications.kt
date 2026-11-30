@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import io.github.tunlezah.roadguard.R
+import io.github.tunlezah.roadguard.reminder.ReminderStatus
 import io.github.tunlezah.roadguard.thermal.ThermalLevel
 import io.github.tunlezah.roadguard.ui.MainActivity
 
@@ -40,9 +41,12 @@ class RecordingNotifications(private val context: Context) {
     private val protectIntent: PendingIntent by lazy { servicePendingIntent(RecordingService.ACTION_PROTECT, REQUEST_PROTECT) }
     private val stopIntent: PendingIntent by lazy { servicePendingIntent(RecordingService.ACTION_STOP, REQUEST_STOP) }
     private val startIntent: PendingIntent by lazy { servicePendingIntent(RecordingService.ACTION_START, REQUEST_START) }
+    private val silenceIntent: PendingIntent by lazy {
+        servicePendingIntent(RecordingService.ACTION_SILENCE_REMINDER, REQUEST_SILENCE)
+    }
 
     /** The actions a notification offers. */
-    enum class Actions { ProtectAndStop, StopOnly, Record, RecordAndStop, None }
+    enum class Actions { ProtectAndStop, StopOnly, Record, RecordAndStop, RecordStopAndSilence, None }
 
     /**
      * Everything the ongoing notification shows. A value type, so the service can tell a real
@@ -79,8 +83,8 @@ class RecordingNotifications(private val context: Context) {
         manager?.createNotificationChannel(alerts)
     }
 
-    fun build(state: RecordingUiState, storageSummary: String?): android.app.Notification =
-        build(contentFor(state, storageSummary))
+    fun build(state: RecordingUiState, storageSummary: String?, reminder: ReminderStatus? = null): android.app.Notification =
+        build(contentFor(state, storageSummary, reminder))
 
     fun build(content: Content): android.app.Notification {
         val builder = NotificationCompat.Builder(context, CHANNEL_RECORDING)
@@ -107,6 +111,12 @@ class RecordingNotifications(private val context: Context) {
             Actions.RecordAndStop -> {
                 builder.addAction(R.drawable.ic_fiber_manual_record, "Record", startIntent)
                 builder.addAction(R.drawable.ic_stop, "Stop", stopIntent)
+            }
+            // Parked at a reminder place: the reminder can be silenced from the lock screen too.
+            Actions.RecordStopAndSilence -> {
+                builder.addAction(R.drawable.ic_fiber_manual_record, "Record", startIntent)
+                builder.addAction(R.drawable.ic_stop, "Stop", stopIntent)
+                builder.addAction(R.drawable.ic_notifications_active, SILENCE_ACTION_LABEL, silenceIntent)
             }
             Actions.None -> Unit
         }
@@ -219,6 +229,9 @@ class RecordingNotifications(private val context: Context) {
         private const val REQUEST_PROTECT = 3
         private const val REQUEST_START = 4
         private const val REQUEST_RESUME = 5
+        private const val REQUEST_SILENCE = 6
+
+        const val SILENCE_ACTION_LABEL = "Silence reminder"
 
         const val PARKED_STOP_TITLE = "Recording stopped while parked"
 
@@ -230,8 +243,16 @@ class RecordingNotifications(private val context: Context) {
         /**
          * What the ongoing notification should say for [state]. Pure, so what the driver is told
          * in every state is unit tested.
+         *
+         * @param reminder the location reminder's status. While parked at a reminder place the
+         *   notification names the place and, while the chime is repeating, offers to silence it.
          */
-        fun contentFor(state: RecordingUiState, storageSummary: String?): Content {
+        fun contentFor(
+            state: RecordingUiState,
+            storageSummary: String?,
+            reminder: ReminderStatus? = null,
+        ): Content {
+            val parked = state.status == RecorderStatus.Parked
             val title = when (state.status) {
                 RecorderStatus.Recording, RecorderStatus.RollingOver -> "Roadguard is recording"
                 RecorderStatus.Starting -> "Roadguard is starting"
@@ -243,8 +264,14 @@ class RecordingNotifications(private val context: Context) {
             }
             val detail = buildList {
                 // While parked nothing is being recorded, so the profile would only mislead.
-                if (state.status == RecorderStatus.Parked) {
+                if (parked) {
                     add("Recording paused. It resumes when the car moves")
+                    when (reminder) {
+                        is ReminderStatus.Reminding ->
+                            add("Parked at ${reminder.match.location.name}: stop Roadguard if you have finished driving")
+                        is ReminderStatus.Silenced -> add("Parked at ${reminder.match.location.name}: reminder silenced")
+                        is ReminderStatus.Idle, null -> Unit
+                    }
                 } else {
                     state.profile?.let { add(it.label) }
                 }
@@ -262,7 +289,8 @@ class RecordingNotifications(private val context: Context) {
                 RecorderStatus.Starting, RecorderStatus.Stopping, RecorderStatus.Idle -> R.drawable.ic_videocam
             }
             val actions = when {
-                state.status == RecorderStatus.Parked -> Actions.RecordAndStop
+                parked && reminder is ReminderStatus.Reminding -> Actions.RecordStopAndSilence
+                parked -> Actions.RecordAndStop
                 state.canProtect -> Actions.ProtectAndStop
                 state.isSessionActive -> Actions.StopOnly
                 state.status == RecorderStatus.Idle || state.status == RecorderStatus.Failed -> Actions.Record

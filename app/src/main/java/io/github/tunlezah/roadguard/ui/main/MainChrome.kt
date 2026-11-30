@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import io.github.tunlezah.roadguard.R
 import io.github.tunlezah.roadguard.camera.PreviewFitResult
 import io.github.tunlezah.roadguard.recording.RecorderStatus
+import io.github.tunlezah.roadguard.reminder.ReminderStatus
 import io.github.tunlezah.roadguard.storage.StorageState
 import io.github.tunlezah.roadguard.thermal.ThermalLevel
 import io.github.tunlezah.roadguard.ui.components.RecordingDot
@@ -179,6 +180,44 @@ private fun RecordingStatusChip(state: MainUiState) {
             contentDescription = "Parked: recording is paused and resumes when the car moves",
             contentColour = status.idle,
         )
+    }
+}
+
+/**
+ * The location reminder, while it repeats: where the car is parked, and a way to silence it.
+ *
+ * Shown only while the chime is actually repeating -- parked at one of the driver's places, not yet
+ * silenced -- and gone the moment the car moves or the reminder is silenced. Tapping the text opens
+ * the reminder places.
+ */
+@Composable
+fun ParkedReminderBanner(
+    reminder: ReminderStatus,
+    onSilence: () -> Unit,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val reminding = reminder as? ReminderStatus.Reminding ?: return
+    Row(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_notifications_active),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = "Parked at ${reminding.match.location.name}. Switch Roadguard off if you have finished driving.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.weight(1f).clickable(onClick = onOpen),
+        )
+        FilledTonalButton(onClick = onSilence) { Text("Silence") }
     }
 }
 

@@ -181,3 +181,22 @@ enum class EventKind { Impact, HardBraking, Manual }
  * and finishes the job with whatever segments exist.
  */
 enum class EventState { AwaitingPostRoll, Protected, Incomplete }
+
+/**
+ * A place where a gentle reminder plays once the car is parked there; see
+ * [io.github.tunlezah.roadguard.reminder.ReminderLocation], which is what the rest of the app uses.
+ *
+ * Kept in the same on-device database as the recording index because it is the app's one store of
+ * structured records with explicit, tested migrations -- not because it has anything to do with
+ * footage. Like everything else in it, it never leaves the phone: backup and device transfer are
+ * disabled for the whole app (`res/xml/data_extraction_rules.xml`).
+ */
+@Entity(tableName = "reminder_locations")
+data class ReminderLocationEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val latitude: Double,
+    val longitude: Double,
+    val radiusMetres: Int,
+    val enabled: Boolean,
+)

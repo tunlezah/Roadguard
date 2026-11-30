@@ -27,7 +27,7 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
 
 > ### Status: complete and building; **never run on a device**
 >
-> The application is fully implemented, 744 automated tests pass, Android Lint is clean and both
+> The application is fully implemented, 919 automated tests pass, Android Lint is clean and both
 > APKs build and verify. **It has never been installed on a phone or an emulator** — no device was
 > available. So there are no screenshots, no measured benchmarks and no physical thermal
 > validation, and this README does not pretend otherwise. [What is and is not
@@ -66,6 +66,19 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
   when power is connected. After a further 30 minutes without moving Roadguard switches off completely and
   says so in a silent notification that records again with one tap. Both times are adjustable, and
   the whole thing can be turned off. See [`docs/architecture.md`](docs/architecture.md) §3.4.
+
+### Location reminders
+- **A gentle reminder to switch Roadguard off** at the places you choose — home, work, the shops.
+  Mark each one on the offline map by moving it under a fixed marker, name it, and pick a radius
+  (25–300 m, or custom). No address is typed and nothing is looked up.
+- **Only when parked there.** The chime plays once Roadguard has paused recording because the car
+  is parked *and* GPS puts the parked car inside an enabled place — never while driving through
+  one. It reuses the parking detector's verdict and the fixes it already has; GPS is not switched
+  back on for it.
+- **Soft, short and repeating**: three electronic dings like a seatbelt reminder, every minute by
+  default, until the car moves, you silence it (on screen or from the notification), or Roadguard
+  switches itself off. Places can be switched off, edited and deleted, and all of them are drawn on
+  a map with their circles. See [`docs/architecture.md`](docs/architecture.md) §3.5.
 
 ### Event protection
 - **Multi-stage impact detection**, not a threshold: rolling history, energy and duration
@@ -156,7 +169,7 @@ Needs JDK 21 and the Android SDK (platform 37, build tools 37.0.0). Gradle comes
 pinned by version **and SHA-256**.
 
 ```bash
-./gradlew :app:testDebugUnitTest   # 744 tests
+./gradlew :app:testDebugUnitTest   # 919 tests
 ./gradlew :app:lintDebug
 ./gradlew :app:assembleRelease
 ```
@@ -192,7 +205,7 @@ can actually sideload. See [`docs/build.md`](docs/build.md).
 
 | | |
 | --- | --- |
-| Automated tests | **744 pass, 0 fail** — including 86 Compose UI tests that run on the JVM |
+| Automated tests | **919 pass, 0 fail** — including 112 Compose UI tests that run on the JVM |
 | Android Lint | clean, against a baseline of four reviewed categories |
 | Debug APK | builds, `apksigner verify` passes |
 | Release APK | builds (minified, resource-shrunk), `apksigner verify` passes |
@@ -210,6 +223,8 @@ can actually sideload. See [`docs/build.md`](docs/build.md).
 - No drive traces, so the event-detection thresholds are reasoned starting points, not
   measurements.
 - No instrumentation tests exist; the opt-in emulator CI job currently has nothing to run.
+- The location reminder chime has never been heard: its timing, audio focus and routing on a
+  real phone with the screen off are untested (`docs/testing.md` §5.7).
 - **No screenshots**, because fabricating one would be a lie about the product.
 
 The offline map now installs itself on first run from published archives, with no manual step. See

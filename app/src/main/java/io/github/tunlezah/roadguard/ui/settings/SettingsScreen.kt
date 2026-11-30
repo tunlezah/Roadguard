@@ -78,6 +78,7 @@ fun SettingsScreen(
     onOpenStorage: () -> Unit,
     onOpenGallery: () -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenLocationReminders: () -> Unit,
     onOpenPrivacy: () -> Unit,
     onOpenAbout: () -> Unit,
     modifier: Modifier = Modifier,
@@ -495,6 +496,21 @@ fun SettingsScreen(
                             "app, connect power while it is open, or tap its notification.",
                     )
                 }
+            }
+
+            // ── Location reminders ────────────────────────────────────────────────────────────
+            SettingsSection(title = "Location reminders") {
+                SettingsNavigationRow(
+                    title = "Location reminders",
+                    subtitle = when {
+                        !settings.locationRemindersEnabled -> "Off"
+                        !settings.pauseWhenParked -> "Needs \"Pause recording when parked\", above"
+                        else -> "A gentle chime when the car is parked at a place you choose, to remind " +
+                            "you to switch Roadguard off."
+                    },
+                    iconRes = R.drawable.ic_notifications_active,
+                    onClick = onOpenLocationReminders,
+                )
             }
 
             // ── Weather ───────────────────────────────────────────────────────────────────────

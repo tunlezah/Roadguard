@@ -25,6 +25,8 @@ by anything else in the app.** Everything below follows from that.
                        │ WeatherRepository   DiagnosticsCollector     │
                        │ ProtectionCoordinator  DeviceCapabilityProbe │
                        │ TripRepository      OfflinePlaceLookup       │
+                       │ ReminderLocationRepository                   │
+                       │ LocationReminderMonitor (observes only)      │
                        └───────────────────┬──────────────────────────┘
                                            │
                        ┌───────────────────▼──────────────────────────┐
@@ -39,7 +41,8 @@ by anything else in the app.** Everything below follows from that.
                        │ ImpactDetector  ProtectionPlanner  PreviewFit│
                        │ SpeedFilter  PowerPolicy  TripAssembler      │
                        │ TripNaming  PlaceRanking  TrackPointFilter   │
-                       │ RecoveryPolicy                               │
+                       │ RecoveryPolicy  LocationReminderEngine       │
+                       │ ParkedPositionEstimator  ChimeSynth          │
                        └──────────────────────────────────────────────┘
 ```
 
@@ -265,6 +268,92 @@ The thresholds are reasoned, not measured (`docs/testing.md` §5.6), and are gat
 `ParkingTuning` so real traces can replace them. Diagnostics shows the live evidence — whether
 motion data is arriving, the current vibration, how long the vehicle has been still, and what
 last counted as movement — so they can be tuned on a real phone.
+
+### 3.5 Location reminders: a chime when parked at a chosen place
+
+A driver can mark places on the offline map -- home, work, the shops -- each with a radius. When
+the car is **parked** at one of them, a gentle three-ding chime, like a car's seatbelt reminder,
+repeats every interval (a minute by default) to remind them to switch Roadguard off. It is a
+reminder, not a control: it never stops, pauses or delays anything.
+
+**"Parked" is parking's verdict, not a second detector.** The reminder plays only while the
+recorder is `RecorderStatus.Parked` (§3.4), *and* the parked position is inside an enabled place.
+Driving through a place, or sitting at its lights, never plays it -- there is no parked position
+until the car has parked. Nothing in the reminder measures stillness, motion or speed.
+
+```
+RecordingController.state ──── status == Parked? ─┐
+LocationEngine.state ───────── fixes, filtered ────┤
+ReminderLocationRepository ─── the places ─────────┼─► LocationReminderMonitor ─► LocationReminderEngine
+Settings ───────────────────── on/off, interval, ──┘        (observer)               (pure: decides)
+                               pause-after time                 │
+                                                                ▼ chime / stop
+                                                  ChimePlayer ─► one AudioTrack per sequence,
+                                                                 transient duckable audio focus
+```
+
+**Where the parked car is** (`ParkedPositionEstimator`). Parking only happens once the car has
+been verifiably still for the whole *pause after* time (five minutes at the least), so every fix
+taken in that window is a fix of the parked car. While the car is driven the reminder remembers
+recent fixes; at the moment it parks, the sharpest one taken since the still period began -- the
+window is the *pause after* setting -- becomes the parked position. A fix counts only if it
+reports an accuracy within parking's own 30 m limit, was live when it arrived (a cached "last
+known location" is not), and does not show the car moving at parking's own 2.5 m/s. With no such
+fix -- an underground car park -- there is no reminder, unless something else later produces one.
+
+**GNSS stays released.** Parking lets the receiver go, and the reminder never asks for it back: it
+uses fixes that already exist. If the app is on screen while parked the UI's own GNSS claim keeps
+fixes coming, and a *strictly sharper* fix replaces the parked position; a fix that is only as
+sharp never does, which is what stops a drifting receiver walking the position about.
+
+**Matching** (`LocationReminderEngine.select`). Inside means within the radius, boundary included,
+on the same great-circle distance the parking detector measures drift with. Where enabled places
+overlap, the closest centre wins, then the lower id, so the answer never depends on list order.
+Once a place has matched it is kept until the position is more than its radius plus a margin --
+20 m, or the fix's accuracy if that is larger -- outside it. That hysteresis, and the
+sharper-only rule above, are why drift across an edge cannot flicker the reminder on and off.
+
+**Timing.** The first chime of a stop plays the moment both conditions hold, then once per
+interval. The interval belongs to the parking *episode*, not the place, so one stop can never
+produce overlapping or doubled chimes, whichever overlapping place is named. Silencing -- from the
+driving screen, the reminder screen or the ongoing notification's *Silence reminder* action --
+lasts until the episode ends; the next park, anywhere, re-arms it. The reminder stops at once
+when the car moves (the recorder leaves *Parked*), when the place is disabled or deleted, when
+reminders are switched off, or when the driver silences it.
+
+**Lifecycle, and what it costs.** `RecordingService` starts the monitor when it attaches and stops
+it in `onDestroy`, so the reminder lives exactly as long as a session's service does. It adds no
+service, no wake lock, no sensor and no GNSS request: while parked, the service and its wake lock
+are already held for parking's movement watch (§3.4), and that is what lets a chime scheduled
+with the screen off play on time. When the watch period ends and Roadguard switches itself off,
+the recorder goes idle, the reminder goes quiet, the service stands down as before, and the
+monitor's `stop` releases the audio. The reminder never influences `ServiceStandDown`: it cannot
+keep Roadguard running one second longer than parking already does. Between chimes it runs one
+timer and holds nothing else.
+
+**Audio.** The chime is synthesised (`ChimeSynth`): three soft 880 Hz dings with a gentle octave,
+an 8 ms attack and an exponential decay, peaking about 10 dB below full scale, two seconds in
+all. Each sequence gets its own static-mode `AudioTrack`, created when it starts and released
+when it ends; a request while one plays is dropped, so sequences cannot overlap. The usage is
+`USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` -- the satnav-prompt usage: it plays at the driver's media
+volume, reaches the car's speakers when connected, is not muted by vibrate mode (as a
+notification-stream sound would be, on the phone in a cradle that most needs it), and is not an
+alarm (`USAGE_ALARM` would override Do Not Disturb and the volume). Audio focus is requested
+transient and duckable, so music dips for two seconds; a refusal -- a call -- skips that
+sequence, and losing focus mid-chime stops it. Android 15+ grants focus only to the top app or
+one with a foreground service; a reminder only ever plays while the parked session's foreground
+service is running.
+
+**Isolation.** The monitor reads published state and plays a sound. It has no handle on the
+recorder's controls, so it cannot reach recording, clip finalisation, resumption, battery-safe
+mode, thermal management or storage. Its coroutines are a child job of the application scope;
+a failure in them stays there.
+
+**Storage and privacy.** Places are rows in the on-device Room database (table
+`reminder_locations`, added by migration 2→3, validated on every write by
+`ReminderLocationRepository`). Backup and device transfer are disabled for the whole app, nothing
+is looked up -- places are picked on the offline map, never by address -- and the Diagnostics
+section about reminders deliberately omits coordinates and place names.
 
 ## 4. Camera orientation — the boring, normal way
 
@@ -535,4 +624,5 @@ Four themes: Light, Dark, System and OLED-black.
 | Event detection | `event/ImpactDetector.kt`, `event/ProtectionPlanner.kt` |
 | Offline map install | `map/MapRepository.kt`, `map/MapDownloader.kt`, `map/MapInstaller.kt` |
 | Trips, naming, GPX tracks | `trip/TripRepository.kt`, `trip/TripNaming.kt`, `map/PlaceRanking.kt`, `location/TrackRecorder.kt` |
+| Location reminders | `reminder/LocationReminderEngine.kt`, `reminder/ParkedPosition.kt`, `reminder/LocationReminderMonitor.kt`, `reminder/ChimePlayer.kt` |
 | Dependency graph | `core/RoadguardContainer.kt` |

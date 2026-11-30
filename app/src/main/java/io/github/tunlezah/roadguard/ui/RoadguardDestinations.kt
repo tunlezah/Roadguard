@@ -23,4 +23,8 @@ sealed interface RoadguardDestination {
     data object Gallery : RoadguardDestination
     data object About : RoadguardDestination
     data class Player(val segmentId: Long) : RoadguardDestination
+    data object LocationReminders : RoadguardDestination
+
+    /** Adds a reminder place ([placeId] null) or edits one. */
+    data class ReminderPlaceEditor(val placeId: Long?) : RoadguardDestination
 }

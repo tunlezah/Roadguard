@@ -17,6 +17,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import io.github.tunlezah.roadguard.core.RoadguardContainer
+import io.github.tunlezah.roadguard.reminder.ReminderStatus
 import io.github.tunlezah.roadguard.storage.StorageAssessment
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -66,6 +67,13 @@ import kotlinx.coroutines.launch
  * resume by itself when the car moves off without the app on screen. It keeps the wake lock for the
  * watch period too, so the accelerometer can see that happen with the screen off. When the watch
  * period ends the session does, and the service stands down like after any other stop.
+ *
+ * ### Location reminders
+ *
+ * The service starts the [io.github.tunlezah.roadguard.reminder.LocationReminderMonitor] when it
+ * attaches and stops it when it is destroyed, so a reminder can only ever sound while a session's
+ * service -- and, while parked, its wake lock -- is already running for parking's own sake. The
+ * monitor never influences when the service stands down.
  *
  * ### Shutdown
  *
@@ -159,6 +167,7 @@ class RecordingService : LifecycleService() {
             }
 
             ACTION_PROTECT -> container.recordingController.protectNow()
+            ACTION_SILENCE_REMINDER -> container.locationReminders.silence()
             // The promotion above has already re-read the types the permissions now allow.
             ACTION_REFRESH_TYPES -> Unit
             ACTION_SHUTDOWN -> {
@@ -179,7 +188,10 @@ class RecordingService : LifecycleService() {
             runCatching { unregisterReceiver(shutdownReceiver) }
             shutdownReceiverRegistered = false
         }
-        if (attached) container.recordingController.detach()
+        if (attached) {
+            container.locationReminders.stop(owner = this)
+            container.recordingController.detach()
+        }
         super.onDestroy()
     }
 
@@ -213,6 +225,7 @@ class RecordingService : LifecycleService() {
         val notification = notifications.build(
             container.recordingController.state.value,
             storageSummary(container.storageManager.assessment.value),
+            container.locationReminders.status.value,
         )
         for (types in listOf(wanted, ForegroundServiceTypes.CAMERA_ONLY).distinct()) {
             try {
@@ -243,6 +256,7 @@ class RecordingService : LifecycleService() {
         if (attached) return
         attached = true
         container.recordingController.attach(this)
+        container.locationReminders.start(owner = this)
         runCatching {
             registerReceiver(shutdownReceiver, IntentFilter(Intent.ACTION_SHUTDOWN))
             shutdownReceiverRegistered = true
@@ -252,10 +266,11 @@ class RecordingService : LifecycleService() {
             combine(
                 container.recordingController.state,
                 container.storageManager.assessment,
-            ) { state, assessment -> state to assessment }
-                .collect { (state, assessment) ->
+                container.locationReminders.status,
+            ) { state, assessment, reminder -> Triple(state, assessment, reminder) }
+                .collect { (state, assessment, reminder) ->
                     updateWakeLock(state)
-                    updateNotification(state, assessment)
+                    updateNotification(state, assessment, reminder)
                     updateAlerts(state)
                     reviewStandDown(state)
                 }
@@ -274,9 +289,9 @@ class RecordingService : LifecycleService() {
     private fun isAppVisible(): Boolean =
         ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
 
-    private fun updateNotification(state: RecordingUiState, assessment: StorageAssessment?) {
+    private fun updateNotification(state: RecordingUiState, assessment: StorageAssessment?, reminder: ReminderStatus) {
         if (promotedTypes == null) return
-        val content = RecordingNotifications.contentFor(state, storageSummary(assessment))
+        val content = RecordingNotifications.contentFor(state, storageSummary(assessment), reminder)
         // Most state changes -- progress, counters -- change nothing a person would see.
         if (content == postedContent) return
         postedContent = content
@@ -394,6 +409,9 @@ class RecordingService : LifecycleService() {
         const val ACTION_STOP = "io.github.tunlezah.roadguard.action.STOP"
         const val ACTION_PROTECT = "io.github.tunlezah.roadguard.action.PROTECT"
         const val ACTION_SHUTDOWN = "io.github.tunlezah.roadguard.action.SHUTDOWN"
+
+        /** Silences the location reminder for the rest of this stop; see LocationReminderMonitor. */
+        const val ACTION_SILENCE_REMINDER = "io.github.tunlezah.roadguard.action.SILENCE_REMINDER"
 
         /** Re-reads which foreground-service types the permissions allow, for a visible app. */
         const val ACTION_REFRESH_TYPES = "io.github.tunlezah.roadguard.action.REFRESH_TYPES"

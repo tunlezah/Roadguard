@@ -8,6 +8,11 @@ import io.github.tunlezah.roadguard.capability.RecordingProfile
 import io.github.tunlezah.roadguard.capability.Resolution
 import io.github.tunlezah.roadguard.capability.VideoMimeTypes
 import io.github.tunlezah.roadguard.recording.RecordingNotifications.Actions
+import io.github.tunlezah.roadguard.reminder.ReminderFix
+import io.github.tunlezah.roadguard.reminder.ReminderIdleReason
+import io.github.tunlezah.roadguard.reminder.ReminderLocation
+import io.github.tunlezah.roadguard.reminder.ReminderMatch
+import io.github.tunlezah.roadguard.reminder.ReminderStatus
 import io.github.tunlezah.roadguard.thermal.ThermalLevel
 import org.junit.Test
 
@@ -167,5 +172,50 @@ class RecordingNotificationContentTest {
             audioMuted = true,
         )
         assertThat(content(after, "1 MB of 2 MB")).isEqualTo(content(before, "1 MB of 2 MB"))
+    }
+
+    // ── Location reminders ────────────────────────────────────────────────────────────
+
+    private val home = ReminderLocation(id = 1, name = "Home", latitude = -35.28, longitude = 149.13)
+    private val match = ReminderMatch(home, distanceMetres = 20.0, fix = ReminderFix(-35.28, 149.13, 6f, 0L))
+
+    @Test
+    fun `parked at a reminder place names it and offers to silence the reminder`() {
+        val content = RecordingNotifications.contentFor(
+            RecordingUiState(status = RecorderStatus.Parked),
+            storageSummary = null,
+            reminder = ReminderStatus.Reminding(match, lastChimeAtMs = 0L),
+        )
+        assertThat(content.text).contains("Parked at Home")
+        assertThat(content.actions).isEqualTo(Actions.RecordStopAndSilence)
+        // Still the parked notification: record and stop are both still there.
+        assertThat(content.title).isEqualTo(content(RecordingUiState(status = RecorderStatus.Parked)).title)
+    }
+
+    @Test
+    fun `a silenced reminder is mentioned but not offered for silencing again`() {
+        val content = RecordingNotifications.contentFor(
+            RecordingUiState(status = RecorderStatus.Parked),
+            storageSummary = null,
+            reminder = ReminderStatus.Silenced(match),
+        )
+        assertThat(content.text).contains("reminder silenced")
+        assertThat(content.actions).isEqualTo(Actions.RecordAndStop)
+    }
+
+    @Test
+    fun `an idle reminder leaves the parked notification exactly as it was`() {
+        val parked = RecordingUiState(status = RecorderStatus.Parked)
+        val withIdle = RecordingNotifications.contentFor(parked, null, ReminderStatus.Idle(ReminderIdleReason.NotAtAPlace))
+        assertThat(withIdle).isEqualTo(content(parked))
+    }
+
+    @Test
+    fun `a reminder status cannot change the notification of a session that is not parked`() {
+        // The engine only reminds while parked; the notification must not claim otherwise even
+        // if handed a stale status during the transition.
+        val recording = RecordingUiState(status = RecorderStatus.Recording, profile = profile())
+        val withStale = RecordingNotifications.contentFor(recording, null, ReminderStatus.Reminding(match, 0L))
+        assertThat(withStale).isEqualTo(content(recording))
     }
 }
