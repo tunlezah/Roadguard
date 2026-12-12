@@ -28,6 +28,10 @@ import java.util.concurrent.TimeUnit
  *  * **Integrity** is a published SHA-256 when the source publishes one. Most OpenStreetMap
  *    extract mirrors do not, so the caller also verifies structurally -- a download that is the
  *    wrong length or that the map renderer cannot open is rejected either way.
+ *  * **Size** is held to the catalogue's published figure when it states one. Without a pinned
+ *    hash that figure is the only thing the catalogue promises about the bytes, so it is enforced
+ *    twice: as a ceiling while the bytes arrive, so a server that keeps sending cannot fill the
+ *    phone's storage, and as an exact match once they stop.
  *  * **Atomicity** is the caller's job via [MapInstaller]: this class only ever writes to a
  *    `.part` file.
  */
@@ -38,20 +42,31 @@ class MapDownloader(
     /**
      * Downloads [url] into `[target].part`, resuming if a partial file exists.
      *
+     * @param expectedSize the catalogue's published size, or null when it states none, in which
+     *   case the length is not checked here (the caller's structural verification still runs).
      * @param onProgress called with (bytesDownloaded, totalBytes or null, bytesPerSecond or null).
      * @return the completed `.part` file, or a failure. Cancellation of the calling coroutine
-     *   leaves the partial file in place so the next attempt resumes.
+     *   leaves the partial file in place so the next attempt resumes. A download rejected for its
+     *   size or checksum is deleted instead, because resuming into it would only repeat the fault.
      */
     suspend fun download(
         url: String,
         target: File,
         expectedSha256: String? = null,
+        expectedSize: Long? = null,
         onProgress: (Long, Long?, Long?) -> Unit = { _, _, _ -> },
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val partial = File(target.parentFile, target.name + PART_SUFFIX)
             partial.parentFile?.mkdirs()
             var existing = if (partial.exists()) partial.length() else 0L
+            if (exceedsPublishedSize(existing, expectedSize)) {
+                // Left over from a different build of the archive, or from before this check
+                // existed. No Range request can make it the right size, so start again.
+                Log.i(TAG, "partial download is $existing bytes, more than the published $expectedSize; restarting")
+                partial.delete()
+                existing = 0L
+            }
 
             val request = Request.Builder()
                 .url(url)
@@ -74,7 +89,14 @@ class MapDownloader(
                 val body = response.body ?: throw IOException("empty response body")
                 val remaining = body.contentLength().takeIf { it >= 0 }
                 val total = remaining?.let { existing + it }
+                if (total != null && exceedsPublishedSize(total, expectedSize)) {
+                    // The server has said up front that it will send more than the catalogue
+                    // promised, so there is no reason to read a single byte of it.
+                    partial.delete()
+                    throw IOException("server announced $total bytes, more than the published $expectedSize")
+                }
 
+                var overran = false
                 RandomAccessFile(partial, "rw").use { output ->
                     output.seek(existing)
                     body.source().use { source ->
@@ -87,6 +109,13 @@ class MapDownloader(
                         while (currentCoroutineContext().isActive) {
                             val read = source.read(buffer, 0, buffer.size)
                             if (read == -1) break
+                            // Checked before the write, so not one byte past the ceiling reaches
+                            // storage. A server that sends no Content-Length, or lies in it, is
+                            // caught here.
+                            if (exceedsPublishedSize(downloaded + read, expectedSize)) {
+                                overran = true
+                                break
+                            }
                             output.write(buffer, 0, read)
                             downloaded += read
                             bytesSinceReport += read
@@ -111,7 +140,16 @@ class MapDownloader(
                     }
                 }
 
+                if (overran) {
+                    partial.delete()
+                    throw IOException("server sent more than the published $expectedSize bytes")
+                }
                 if (!currentCoroutineContext().isActive) throw IOException("download cancelled")
+
+                sizeMismatch(partial.length(), expectedSize)?.let { reason ->
+                    partial.delete()
+                    throw IOException(reason)
+                }
 
                 if (expectedSha256 != null) {
                     val actual = sha256(partial)
@@ -162,6 +200,22 @@ class MapDownloader(
          * first-run map installation for every user.
          */
         const val USER_AGENT = "Roadguard/1.0 (offline dashcam; +https://github.com/tunlezah/Roadguard)"
+
+        /** True when [bytes] is more than the catalogue's [published] size; never when it states none. */
+        fun exceedsPublishedSize(bytes: Long, published: Long?): Boolean = published != null && bytes > published
+
+        /**
+         * Why a finished download of [actual] bytes is not the [published] size, or null when it is,
+         * or when the catalogue states no size.
+         *
+         * Exact, not approximate: the catalogue's sizes are read from the published files' own
+         * Content-Length, so any difference means these are not the bytes the catalogue describes.
+         */
+        fun sizeMismatch(actual: Long, published: Long?): String? = when {
+            published == null || actual == published -> null
+            actual < published -> "download stopped short: $actual of the published $published bytes"
+            else -> "download is $actual bytes, more than the published $published"
+        }
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

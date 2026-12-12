@@ -1,6 +1,7 @@
 package io.github.tunlezah.roadguard.map
 
 import android.util.Log
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -96,7 +97,7 @@ class PmtilesReader private constructor(
         }
         return when (compression) {
             COMPRESSION_NONE, COMPRESSION_UNKNOWN -> raw
-            COMPRESSION_GZIP -> GZIPInputStream(raw.inputStream()).use { it.readBytes() }
+            COMPRESSION_GZIP -> BoundedGzip.inflate(raw, MAX_INFLATED_BLOCK_BYTES)
             else -> throw IOException("unsupported compression $compression")
         }
     }
@@ -113,6 +114,16 @@ class PmtilesReader private constructor(
 
         /** A single tile or directory bigger than this is not something a phone should inflate. */
         private const val MAX_BLOCK_BYTES = 32L * 1024 * 1024
+
+        /**
+         * The most a single block may grow to once inflated.
+         *
+         * [MAX_BLOCK_BYTES] only bounds what is read off the disk. Gzip compresses a run of zeros
+         * about a thousand to one, so a 32 MiB block could otherwise inflate to tens of gigabytes
+         * and take the recorder's process down with it. Real Protomaps tiles and directories are
+         * well under a megabyte inflated; 64 MiB leaves a wide margin for a legitimate outlier.
+         */
+        const val MAX_INFLATED_BLOCK_BYTES = 64L * 1024 * 1024
 
         /** Opens [archive], or returns null when it is not a PMTiles v3 file this reader can use. */
         fun open(archive: File): PmtilesReader? {
@@ -274,5 +285,36 @@ class PmtilesReader private constructor(
                 if (shift > 63) throw IOException("varint too long")
             }
         }
+    }
+}
+
+/**
+ * Gzip inflation with a ceiling on the output.
+ *
+ * `GZIPInputStream.readBytes()` keeps growing its buffer for as long as the stream keeps producing,
+ * so the size of the result is chosen by whoever wrote the file. Archives come from the network, so
+ * that choice must not be theirs: past [limit] bytes this stops and throws instead of allocating.
+ */
+internal object BoundedGzip {
+
+    private const val BUFFER_BYTES = 64 * 1024
+
+    /** The inflated contents of [compressed], or [IOException] once they would exceed [limit] bytes. */
+    @Throws(IOException::class)
+    fun inflate(compressed: ByteArray, limit: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPInputStream(compressed.inputStream()).use { input ->
+            val buffer = ByteArray(BUFFER_BYTES)
+            var total = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                // Checked before the bytes are kept, so the buffer never grows past the limit.
+                if (total > limit) throw IOException("gzip data inflates past $limit bytes")
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toByteArray()
     }
 }

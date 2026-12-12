@@ -204,7 +204,14 @@ object VectorTileDecoder {
 
         fun readLengthDelimited(): Pair<Int, Int> {
             val length = readVarint()
-            if (length < 0 || position + length > end) throw IOException("length $length overruns message")
+            // Compared against the room left rather than as `position + length > end`: a varint can
+            // carry a length near Long.MAX_VALUE, the sum then wraps negative and passes, and the
+            // truncating toInt() below turns it into a negative step that walks the cursor
+            // backwards over bytes it has already read, forever. `end - position` cannot overflow
+            // (both are non-negative Ints), and anything it admits is at most Int.MAX_VALUE.
+            if (length < 0 || length > Int.MAX_VALUE || length > end - position) {
+                throw IOException("length $length overruns message")
+            }
             val start = position
             position += length.toInt()
             return start to position
