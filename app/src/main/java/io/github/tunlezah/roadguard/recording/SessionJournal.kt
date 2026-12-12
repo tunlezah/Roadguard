@@ -64,10 +64,42 @@ open class SessionJournal(context: Context) {
     /** True while an explicit Stop is still in force, i.e. no manual start has happened since. */
     open fun wasUserStopped(): Boolean = preferences.getBoolean(KEY_USER_STOPPED, false)
 
+    /**
+     * Makes the one-time token the "tap to resume" notification carries.
+     *
+     * The activity is exported -- it is the launcher -- so any app can send it an intent. Without
+     * a token, an intent that merely *said* "resume recording" was enough to start the camera and
+     * to override an explicit Stop. The token is random, known only to this app's own storage and
+     * to the notification Roadguard itself posted, and good for one use. Issuing a new one
+     * replaces the last, so only the newest notification works.
+     */
+    open fun issueResumeToken(): String {
+        val token = java.util.UUID.randomUUID().toString()
+        preferences.edit { putString(KEY_RESUME_TOKEN, token) }
+        return token
+    }
+
+    /**
+     * True, once, for the token [issueResumeToken] last handed out; false for anything else,
+     * including a second use of the same token and a null. A match clears it.
+     */
+    open fun consumeResumeToken(token: String?): Boolean {
+        val expected = preferences.getString(KEY_RESUME_TOKEN, null)
+        if (token.isNullOrEmpty() || expected.isNullOrEmpty()) return false
+        // Constant-time, so how long the comparison takes says nothing about how much matched.
+        val matches = java.security.MessageDigest.isEqual(
+            token.toByteArray(Charsets.UTF_8),
+            expected.toByteArray(Charsets.UTF_8),
+        )
+        if (matches) preferences.edit { remove(KEY_RESUME_TOKEN) }
+        return matches
+    }
+
     private companion object {
         const val FILE_NAME = "roadguard_session"
         const val KEY_ACTIVE = "recording_active"
         const val KEY_SINCE = "recording_since"
         const val KEY_USER_STOPPED = "user_stopped"
+        const val KEY_RESUME_TOKEN = "resume_token"
     }
 }

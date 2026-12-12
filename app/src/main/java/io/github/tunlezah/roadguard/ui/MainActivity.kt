@@ -13,6 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -28,6 +29,8 @@ import io.github.tunlezah.roadguard.recording.RecorderStatus
 import io.github.tunlezah.roadguard.recording.RecordingService
 import io.github.tunlezah.roadguard.settings.OrientationMode
 import io.github.tunlezah.roadguard.settings.Settings as RoadguardSettings
+import io.github.tunlezah.roadguard.ui.security.KeyguardUnlockGate
+import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
 import io.github.tunlezah.roadguard.ui.theme.RoadguardTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -56,6 +59,8 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private val container: RoadguardContainer by lazy { RoadguardContainer.from(this) }
+
+    private val unlockGate by lazy { KeyguardUnlockGate(this) }
 
     /**
      * True once recording has been started (by any route) during this Activity instance, so
@@ -96,14 +101,18 @@ class MainActivity : ComponentActivity() {
                 themeSetting = settings.theme,
                 useDynamicColour = settings.useDynamicColour,
             ) {
-                RoadguardApp(
-                    container = container,
-                    onRequestCorePermissions = ::requestCorePermissions,
-                    onRequestMicrophonePermission = ::requestMicrophonePermission,
-                    onOpenAppSettings = ::openAppSettings,
-                    onStartRecording = ::startRecordingService,
-                    onStopRecording = { RecordingService.send(this, RecordingService.ACTION_STOP) },
-                )
+                // The activity shows over the lock screen; this is what keeps that from meaning
+                // "everything works without the PIN". See UnlockGate.
+                CompositionLocalProvider(LocalUnlockGate provides unlockGate) {
+                    RoadguardApp(
+                        container = container,
+                        onRequestCorePermissions = ::requestCorePermissions,
+                        onRequestMicrophonePermission = ::requestMicrophonePermission,
+                        onOpenAppSettings = ::openAppSettings,
+                        onStartRecording = ::startRecordingService,
+                        onStopRecording = { RecordingService.send(this, RecordingService.ACTION_STOP) },
+                    )
+                }
             }
         }
     }
@@ -333,6 +342,12 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** Set on the intent of the "resume recording" notification. */
         const val EXTRA_RESUME_RECORDING = "io.github.tunlezah.roadguard.extra.RESUME_RECORDING"
+
+        /**
+         * The one-time token that proves a resume request came from Roadguard's own notification.
+         * See [io.github.tunlezah.roadguard.recording.SessionJournal.issueResumeToken].
+         */
+        const val EXTRA_RESUME_TOKEN = "io.github.tunlezah.roadguard.extra.RESUME_TOKEN"
 
         /**
          * How often the UI wants a fix while it is on screen.

@@ -95,6 +95,12 @@ enum class MapRenderBudget(val label: String) {
  *   ceiling. The thermal ladder never sets it; battery-safe mode does
  *   ([io.github.tunlezah.roadguard.power.PowerPolicy.restrain]). A ceiling rather than another
  *   step down, so a device already recording 720p is not pushed to 480p just to save power.
+ * @property dimDisplay the screen should dim once it has gone untouched, whatever the screen-saver
+ *   setting says. The display is the cheapest thing a hot phone can shed: it costs real power and
+ *   contributes nothing to the evidence.
+ * @property maxSegmentSeconds the longest a clip may run, or null for the driver's own setting. A
+ *   clip is only playable once it has been closed, so when the phone is likely to die without
+ *   warning -- very hot, or nearly flat -- shorter clips put less footage at risk.
  * @property requiresRebind true when applying this plan needs the camera use cases rebound,
  *   which Roadguard only ever does at a segment boundary so a recording is never cut short.
  */
@@ -116,6 +122,8 @@ data class ThermalPlan(
     val warnUser: Boolean,
     val userMessage: String?,
     val qualityCeiling: String? = null,
+    val dimDisplay: Boolean = false,
+    val maxSegmentSeconds: Int? = null,
 ) {
     /**
      * True when moving from [previous] to this plan changes something the camera session
