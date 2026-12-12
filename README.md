@@ -84,13 +84,15 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
   dies. Battery Saver aside, never while a charger is holding the level or raising it; and the
   clip being recorded is closed cleanly, never cut.
 - **Starts by itself.** With *Start recording automatically* on (the default), recording begins
-  when you open Roadguard and each time you come back to it from another app, not only the first
-  time after a restart. Connecting vehicle power starts it too — or, if you chose *Ask me*, posts a
-  notification to tap. Android does not let a camera start from behind another app or with the
-  screen off, so power that arrives then posts "Power connected - tap to start recording", and
+  each time you come back to Roadguard: when you open it, when you return to it from another app,
+  and when you unlock the phone with Roadguard showing. On a phone left in its cradle on power,
+  waking the screen is enough. Connecting vehicle power starts it too — or, if you chose *Ask me*,
+  posts a notification to tap. Android does not let a camera start from behind another app or with
+  the screen off, so power that arrives then posts "Power connected - tap to start recording", and
   recording starts as soon as Roadguard is on screen. Stop is respected: after you press it,
-  nothing starts by itself until you record by hand. Waking the screen with Roadguard already
-  showing does not, by itself, restart a recording that your power or parking settings ended.
+  nothing starts by itself until you record by hand. On battery, a screen that merely lights up
+  over the lock screen does not restart a recording that your power or parking settings ended;
+  unlocking does, and so does Record, which needs no unlock.
 - **The screen gets out of the way.** While recording, after 30 seconds without a touch the screen
   dims right down (the default on a new install) or, if you choose, goes black apart from a small
   recording line. A touch brings it back, and the touch that wakes a black screen presses nothing

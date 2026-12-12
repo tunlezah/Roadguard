@@ -155,10 +155,14 @@ Properties that follow from that order:
   partial file leaves its validator — a strong `ETag`, else `Last-Modified` — in a small file
   beside it, and a resume sends it back as `If-Range`. If the archive was republished in between,
   the server sends the whole new file and the old partial is discarded, instead of the new
-  file's tail being joined to the old file's head. A server that answers a resume with "nothing
-  more" (HTTP 416) when the partial file is already as long as the archive means the download had
-  finished before the app was stopped: the file is checked and installed. A 416 against a
-  partial file that is too short discards it and starts again, once.
+  file's tail being joined to the old file's head. A validator the HTTP client could not send
+  back (anything but printable ASCII, or longer than 512 characters) is not saved, and the resume
+  goes out without one. A server that answers a resume with "nothing more" (HTTP 416) normally
+  says how long its file is; if the partial file is exactly that long, the download had finished
+  before the app was stopped, and the file is checked and installed. If the 416 states no length,
+  the partial file is accepted only when it is not short of the published size. Any other
+  partial file — longer or shorter than the server's file, so the start of some other version —
+  is discarded and the download starts again, once.
 * **The storage budget is checked first**, using the same reserve the recorder respects. A map
   download can never eat the recording headroom.
 * Progress reporting is throttled to whole percents and a minimum interval, so a 250 MB download

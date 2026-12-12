@@ -237,6 +237,11 @@ the process dies between the phases, the original is still in quarantine and the
 the next start as a missing file. A salvage is deliberately not retried from quarantine on a later
 start: one that crashed the process in native code would then crash every start.
 
+Because the rebuilding runs beside a live recorder and an open gallery, it writes back only what
+it determined — whole, the new length and size, the recovered mark — so a protection applied
+while a clip was being rebuilt is kept. A clip deleted while it was being rebuilt stays deleted:
+its copy is removed. And the copy is never moved onto a file that took its name in the meantime.
+
 **How.** Salvage walks the media data as length-prefixed NAL units, groups them into frames and
 finds the key frames. The decoder configuration comes from parameter sets in the media itself
 (H.264 only) or, failing that and always for HEVC, from a complete clip recorded with the same
