@@ -87,8 +87,10 @@ class RoadguardContainer(private val appContext: Context) {
     )
 
     /**
-     * Completed once start-up reconciliation has finished (or failed). The recorder waits for it,
-     * bounded, before writing its first segment: see [RecordingController].
+     * Completed once the first phase of start-up reconciliation -- the index repair, which copies
+     * nothing -- has finished (or failed). The recorder waits for it, bounded, before writing its
+     * first segment: see [RecordingController]. Salvaging truncated clips is the second phase and
+     * runs after this is completed, so it never holds the recorder up.
      */
     private val startupRepair = CompletableDeferred<Unit>()
 
