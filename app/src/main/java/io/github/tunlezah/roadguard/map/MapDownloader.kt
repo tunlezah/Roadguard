@@ -26,12 +26,16 @@ import java.util.concurrent.TimeUnit
  *  * **Progress** is reported by callback, throttled to whole percent, so a 700 MB download does
  *    not push thousands of state updates through Compose.
  *  * **Integrity** is a published SHA-256 when the source publishes one. Most OpenStreetMap
- *    extract mirrors do not, so the caller also verifies structurally -- a download that is the
- *    wrong length or that the map renderer cannot open is rejected either way.
- *  * **Size** is held to the catalogue's published figure when it states one. Without a pinned
- *    hash that figure is the only thing the catalogue promises about the bytes, so it is enforced
- *    twice: as a ceiling while the bytes arrive, so a server that keeps sending cannot fill the
- *    phone's storage, and as an exact match once they stop.
+ *    extract mirrors do not, so the caller also verifies structurally -- a download that is far
+ *    too short or that the map renderer cannot open is rejected either way.
+ *  * **Size** is bounded by a generous ceiling derived from the catalogue's published figure
+ *    ([ceilingFor]), not held to that figure exactly. The archive can be republished by its own
+ *    workflow (see the comment in `assets/map_packages.json`), so the bytes may legitimately
+ *    differ in size from what an installed build's catalogue says; an exact match would make every
+ *    installed build fail every map install after the first republish. The ceiling exists only to
+ *    stop a runaway or hostile server filling the phone's storage. At the other end, a stream that
+ *    ends cleanly well short of the published size ([MapInstaller.isShortOfPublished]) has not
+ *    finished, so it fails but keeps its `.part` file and the next attempt resumes it.
  *  * **Atomicity** is the caller's job via [MapInstaller]: this class only ever writes to a
  *    `.part` file.
  */
@@ -45,9 +49,11 @@ class MapDownloader(
      * @param expectedSize the catalogue's published size, or null when it states none, in which
      *   case the length is not checked here (the caller's structural verification still runs).
      * @param onProgress called with (bytesDownloaded, totalBytes or null, bytesPerSecond or null).
-     * @return the completed `.part` file, or a failure. Cancellation of the calling coroutine
-     *   leaves the partial file in place so the next attempt resumes. A download rejected for its
-     *   size or checksum is deleted instead, because resuming into it would only repeat the fault.
+     * @return the completed `.part` file, or a failure. Cancellation of the calling coroutine, a
+     *   network error, or a stream that ends cleanly too short all leave the partial file in place
+     *   so the next attempt resumes with a Range request. Only a download that passes the size
+     *   ceiling, or fails a pinned checksum, is deleted, because resuming into it would only repeat
+     *   the fault.
      */
     suspend fun download(
         url: String,
@@ -60,10 +66,10 @@ class MapDownloader(
             val partial = File(target.parentFile, target.name + PART_SUFFIX)
             partial.parentFile?.mkdirs()
             var existing = if (partial.exists()) partial.length() else 0L
-            if (exceedsPublishedSize(existing, expectedSize)) {
-                // Left over from a different build of the archive, or from before this check
-                // existed. No Range request can make it the right size, so start again.
-                Log.i(TAG, "partial download is $existing bytes, more than the published $expectedSize; restarting")
+            if (exceedsCeiling(existing, expectedSize)) {
+                // Left over from a runaway server or a very different archive. Resuming would only
+                // add to bytes that can never be accepted, so start again.
+                Log.i(TAG, "partial download is $existing bytes, above the ceiling for the published $expectedSize; restarting")
                 partial.delete()
                 existing = 0L
             }
@@ -89,11 +95,11 @@ class MapDownloader(
                 val body = response.body ?: throw IOException("empty response body")
                 val remaining = body.contentLength().takeIf { it >= 0 }
                 val total = remaining?.let { existing + it }
-                if (total != null && exceedsPublishedSize(total, expectedSize)) {
-                    // The server has said up front that it will send more than the catalogue
-                    // promised, so there is no reason to read a single byte of it.
+                if (total != null && exceedsCeiling(total, expectedSize)) {
+                    // The server has said up front that it will send far more than any republish
+                    // of the catalogued archive could be, so there is no reason to read a byte.
                     partial.delete()
-                    throw IOException("server announced $total bytes, more than the published $expectedSize")
+                    throw IOException("server announced $total bytes, above the ceiling for the published $expectedSize")
                 }
 
                 var overran = false
@@ -112,7 +118,7 @@ class MapDownloader(
                             // Checked before the write, so not one byte past the ceiling reaches
                             // storage. A server that sends no Content-Length, or lies in it, is
                             // caught here.
-                            if (exceedsPublishedSize(downloaded + read, expectedSize)) {
+                            if (exceedsCeiling(downloaded + read, expectedSize)) {
                                 overran = true
                                 break
                             }
@@ -142,13 +148,16 @@ class MapDownloader(
 
                 if (overran) {
                     partial.delete()
-                    throw IOException("server sent more than the published $expectedSize bytes")
+                    throw IOException("server sent more than the ceiling for the published $expectedSize bytes")
                 }
                 if (!currentCoroutineContext().isActive) throw IOException("download cancelled")
 
-                sizeMismatch(partial.length(), expectedSize)?.let { reason ->
-                    partial.delete()
-                    throw IOException(reason)
+                val length = partial.length()
+                if (MapInstaller.isShortOfPublished(length, expectedSize)) {
+                    // The stream ended cleanly but well before the archive could be complete: a
+                    // dropped connection that looked like an orderly close. The bytes so far are
+                    // good, so they are kept for a Range request next time.
+                    throw IOException("download stopped short: $length of the published $expectedSize bytes; will resume")
                 }
 
                 if (expectedSha256 != null) {
@@ -201,21 +210,28 @@ class MapDownloader(
          */
         const val USER_AGENT = "Roadguard/1.0 (offline dashcam; +https://github.com/tunlezah/Roadguard)"
 
-        /** True when [bytes] is more than the catalogue's [published] size; never when it states none. */
-        fun exceedsPublishedSize(bytes: Long, published: Long?): Boolean = published != null && bytes > published
+        /** The smallest margin the ceiling allows above a published size: 64 MiB. */
+        const val CEILING_MIN_MARGIN_BYTES = 64L * 1024 * 1024
 
         /**
-         * Why a finished download of [actual] bytes is not the [published] size, or null when it is,
-         * or when the catalogue states no size.
+         * The most bytes accepted for an archive whose catalogue entry says [published]: the
+         * published size plus half of it again, or plus 64 MiB if that is more.
          *
-         * Exact, not approximate: the catalogue's sizes are read from the published files' own
-         * Content-Length, so any difference means these are not the bytes the catalogue describes.
+         * Generous on purpose. Its only job is to stop a runaway or hostile server filling the
+         * phone's storage; a republished archive that grew is legitimate and must pass. Half again
+         * is far more growth than a rebuild of the same region from newer OpenStreetMap data
+         * should produce (reasoned, not measured), and the 64 MiB floor keeps small packages from
+         * having a ceiling so tight that an ordinary rebuild would trip it. Saturates rather than
+         * overflowing.
          */
-        fun sizeMismatch(actual: Long, published: Long?): String? = when {
-            published == null || actual == published -> null
-            actual < published -> "download stopped short: $actual of the published $published bytes"
-            else -> "download is $actual bytes, more than the published $published"
+        fun ceilingFor(published: Long): Long {
+            val margin = maxOf(published / 2, CEILING_MIN_MARGIN_BYTES)
+            return if (published > Long.MAX_VALUE - margin) Long.MAX_VALUE else published + margin
         }
+
+        /** True when [bytes] is past the ceiling for the catalogue's [published] size; never when it states none. */
+        fun exceedsCeiling(bytes: Long, published: Long?): Boolean =
+            published != null && bytes > ceilingFor(published)
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

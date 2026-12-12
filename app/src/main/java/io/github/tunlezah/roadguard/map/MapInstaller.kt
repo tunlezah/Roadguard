@@ -36,9 +36,10 @@ object MapInstaller {
      *
      * A published checksum, when the source provides one, is already checked by the downloader.
      * Most OpenStreetMap extract mirrors publish none, so this is the second line of defence: the
-     * file must be non-trivial, must match the published size when one was stated, and must begin
-     * with the magic bytes its extension implies. That catches the realistic failure -- a truncated
-     * download or an HTML error page saved as a map -- without pretending to be a checksum.
+     * file must be non-trivial, must not fall short of the published size when one was stated (see
+     * [isShortOfPublished]), and must begin with the magic bytes its extension implies.
+     * That catches the realistic failure -- a truncated download or an HTML error page saved as a
+     * map -- without pretending to be a checksum.
      */
     fun verify(file: File, chosen: MapPackage): Boolean = verificationFailure(file, chosen) == null
 
@@ -55,12 +56,8 @@ object MapInstaller {
         if (!file.exists() || file.length() < MIN_PLAUSIBLE_BYTES) {
             return "archive is implausibly small: ${file.length()} bytes"
         }
-        chosen.sizeBytes?.let { expected ->
-            // Allow a small tolerance: some mirrors publish rounded sizes.
-            val tolerance = (expected / 100).coerceAtLeast(64 * 1024)
-            if (file.length() < expected - tolerance) {
-                return "archive is short: ${file.length()} of $expected bytes"
-            }
+        if (isShortOfPublished(file.length(), chosen.sizeBytes)) {
+            return "archive is short: ${file.length()} of ${chosen.sizeBytes} bytes"
         }
         val extension = archiveExtension(chosen.downloadUrl)
         if (!hasExpectedMagic(file, extension)) {
@@ -73,6 +70,22 @@ object MapInstaller {
                 ?.let { return it }
         }
         return null
+    }
+
+    /**
+     * True when an archive of [actual] bytes is too short to be the package the catalogue
+     * [published], or never when the catalogue states no size.
+     *
+     * A small shortfall is tolerated -- 1 %, and at least 64 KiB -- because some mirrors publish
+     * rounded sizes and the map workflow can republish the archive slightly smaller. Any larger
+     * size passes here: a republished archive may grow, and the downloader's ceiling already
+     * stops a runaway server. [MapDownloader] uses this same rule to decide that a stream which
+     * ended cleanly has not finished, so the two can never disagree about what "short" means.
+     */
+    fun isShortOfPublished(actual: Long, published: Long?): Boolean {
+        if (published == null) return false
+        val tolerance = (published / 100).coerceAtLeast(SHORT_TOLERANCE_MIN_BYTES)
+        return actual < published - tolerance
     }
 
     /**
@@ -176,5 +189,6 @@ object MapInstaller {
     }
 
     private const val MIN_PLAUSIBLE_BYTES = 256L * 1024
+    private const val SHORT_TOLERANCE_MIN_BYTES = 64L * 1024
     private const val MAGIC_BYTES = 32
 }
