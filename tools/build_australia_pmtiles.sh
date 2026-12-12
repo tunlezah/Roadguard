@@ -42,9 +42,23 @@ HEAP="${ROADGUARD_MAP_HEAP:-6g}"
 THREADS="${ROADGUARD_MAP_THREADS:-$(nproc 2>/dev/null || echo 4)}"
 ARCHIVE_NAME="${ROADGUARD_MAP_NAME:-australia-shortbread.pmtiles}"
 
+# planetiler turns the area into a Geofabrik download URL, so it is held to what a Geofabrik area
+# path looks like (lower-case words joined by /, for example australia-oceania/australia). The
+# pattern admits no dot, so it can never carry "..". The build workflow checks the same pattern
+# before it calls this script; the check is repeated here for anyone running it by hand.
+if [[ ! "$AREA" =~ ^[a-z0-9][a-z0-9/_-]*$ ]]; then
+  echo "ROADGUARD_MAP_AREA must match ^[a-z0-9][a-z0-9/_-]*\$ (got: $AREA)" >&2
+  exit 1
+fi
+
 mkdir -p "$OUT_DIR" "$WORK_DIR"
 cd "$WORK_DIR"
 
+# planetiler is fetched at whatever release is current, without a checksum. In the build-offline-map
+# workflow this script runs only in the read-only build job, which holds no token that can write to
+# the repository, so an unexpected release cannot reach the publish step's write token. Pinning it
+# to a version and SHA-256 is the owner's to do, because the checksum has to come from a release the
+# owner has checked rather than from whatever this download happens to return.
 if [ ! -f planetiler.jar ]; then
   echo "==> downloading planetiler"
   curl -sSL --retry 4 --retry-delay 5 -o planetiler.jar \

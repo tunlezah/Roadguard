@@ -22,7 +22,8 @@ name: Build offline map
 # discourages hotlinking outright and Mapsforge's server is labelled "not suitable for mass
 # downloads". So: build once, host once, attribute properly.
 #
-# Run it from the Actions tab. It takes roughly ten minutes and produces a ~1.1 GB asset.
+# Run it from the Actions tab. It takes roughly ten minutes, plus the time to hand the archive from
+# one job to the next, and produces a ~1.1 GB asset.
 
 on:
   workflow_dispatch:
@@ -41,25 +42,41 @@ on:
         required: true
         default: true
 
+# Nothing is granted at the top level; each job asks for exactly what it needs.
 permissions:
-  contents: write
+  contents: read
 
-# Hardening, because this job holds a token that can write to the repository:
+# Hardening. The workflow is two jobs so that the token that can write to the repository never
+# shares a machine with code downloaded at build time:
+#  * `build` holds a read-only token. It runs planetiler (through tools/build_australia_pmtiles.sh)
+#    and the go-pmtiles CLI, both still fetched at whatever version is current when the job runs.
+#    Pinning them to a version and checksum is the owner's to do, because those checksums have to
+#    be taken from a release the owner has checked; until then, the split below is what keeps an
+#    unexpected release of either tool away from the write token. Anything that runs in a job can
+#    take over that job's later steps -- through $GITHUB_ENV, $GITHUB_PATH, BASH_ENV, git hooks or
+#    .git/config -- so giving the token only to later steps of the same job would not isolate it.
+#  * `publish` holds `contents: write` and runs on a fresh runner. It runs no downloaded tool and
+#    nothing the build job produced: only this repository's checked-out files and the runner's own
+#    gh, git, python3, sha256sum and stat. It treats the artifact from `build` as untrusted data: it
+#    measures the archive's size and SHA-256 itself, publishes a checksum file it wrote, and reads
+#    the go-pmtiles version and binary hash only after checking each against a strict pattern.
 #  * Actions are pinned to full commit SHAs (release in the comment); a tag can be moved, a commit
 #    cannot.
 #  * Workflow inputs reach shell scripts only through `env:` and are never pasted into a script by
-#    `${{ }}`, where a crafted value would become shell code. The tag is validated before anything
-#    uses it.
-#  * The checkout does not keep the token in .git/config. Only the two steps that need it -- publish
-#    and push -- are given it, so the build script and the downloaded tools never see it.
-#  * The pmtiles CLI is fetched at whatever version is current; its version and SHA-256 are written
-#    into the release notes so a published archive records exactly which binary verified it.
+#    `${{ }}`, where a crafted value would become shell code. Each job validates the inputs it uses
+#    before anything uses them.
+#  * Neither checkout keeps the token in .git/config. In `publish`, only the two steps that need it
+#    -- publish and push -- are given it.
+#  * The go-pmtiles version and SHA-256 are written into the release notes so a published archive
+#    records exactly which binary verified it.
 
 jobs:
   build:
-    name: Build and publish the Australia archive
+    name: Build and verify the Australia archive (read-only)
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
 
     steps:
       - name: Check out repository
@@ -70,12 +87,23 @@ jobs:
       - name: Validate inputs
         env:
           TAG: ${{ inputs.tag }}
+          AREA: ${{ inputs.area }}
         run: |
           set -euo pipefail
-          # The tag becomes a release name, part of a download URL in the app's catalogue and part
-          # of a commit message, so it is held to the characters a tag needs and nothing else.
-          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._-]+$'; then
-            echo "::error::tag must match ^[A-Za-z0-9._-]+\$"
+          # The tag becomes a release name, a command argument, part of a download URL in the app's
+          # catalogue and part of a commit message, so it is held to the characters a tag needs and
+          # nothing else, starting with a letter or digit so it can never be read as an option.
+          # Bash's =~ anchors ^ and $ to the whole value, so a value with a line break fails here,
+          # where `grep` would have passed it on its first good line.
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::tag must match ^[A-Za-z0-9][A-Za-z0-9._-]*\$"
+            exit 1
+          fi
+          # The area becomes part of the Geofabrik download URL planetiler builds. A Geofabrik area
+          # path is lower-case words joined by / (for example australia-oceania/australia); the
+          # pattern admits no dot, so it can never carry "..".
+          if [[ ! "$AREA" =~ ^[a-z0-9][a-z0-9/_-]*$ ]]; then
+            echo "::error::area must match ^[a-z0-9][a-z0-9/_-]*\$"
             exit 1
           fi
 
@@ -104,9 +132,9 @@ jobs:
           cd "$RUNNER_TEMP"
           VERSION=$(curl -fsSL --proto '=https' https://proxy.golang.org/github.com/protomaps/go-pmtiles/@latest \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["Version"].lstrip("v"))')
-          # The version comes off the network and goes into a URL and into $GITHUB_ENV, so it must
-          # look like a version and nothing else.
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          # The version comes off the network and goes into a URL and into the facts file the
+          # publish job reads, so it must look like a version and nothing else.
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::unexpected go-pmtiles version string"
             exit 1
           fi
@@ -116,8 +144,11 @@ jobs:
           tar xzf pmtiles.tar.gz
           PMTILES_SHA=$(sha256sum pmtiles | cut -d' ' -f1)
           echo "pmtiles binary SHA-256 $PMTILES_SHA"
-          echo "PMTILES_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "PMTILES_SHA=$PMTILES_SHA" >> "$GITHUB_ENV"
+          # The publish job cannot see this job's environment, so the two facts it needs travel in
+          # a small file beside the archive. They are written before the binary first runs; the
+          # publish job checks each against a strict pattern all the same.
+          printf 'go_pmtiles_version=%s\ngo_pmtiles_sha256=%s\n' "$VERSION" "$PMTILES_SHA" \
+            > map-out/pmtiles-facts.txt
           ./pmtiles verify map-out/australia-shortbread.pmtiles
           ./pmtiles show map-out/australia-shortbread.pmtiles
 
@@ -144,15 +175,118 @@ jobs:
           PY
         working-directory: ${{ github.workspace }}
 
+      # The archive is already compressed and is about a gigabyte, so zipping it again would only
+      # cost time. The artifact is needed only until the publish job has read it.
+      - name: Hand the archive to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: offline-map
+          path: |
+            ${{ runner.temp }}/map-out/australia-shortbread.pmtiles
+            ${{ runner.temp }}/map-out/australia-shortbread.pmtiles.sha256
+            ${{ runner.temp }}/map-out/pmtiles-facts.txt
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    name: Publish the archive and update the catalogue
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+
+    # Everything in this job that came from `build` is data from a machine that ran downloaded code.
+    # No step here executes any of it, sources it, or lets it choose a path or a command argument.
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # Checked again here rather than trusted from the build job: this job reads the input
+          # itself, and the same reasons apply (see the build job's check).
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::tag must match ^[A-Za-z0-9][A-Za-z0-9._-]*\$"
+            exit 1
+          fi
+
+      - name: Download the archive from the build job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: offline-map
+          path: ${{ runner.temp }}/artifact
+
+      - name: Measure the archive and read the build facts
+        run: |
+          set -euo pipefail
+          IN="$RUNNER_TEMP/artifact"
+          OUT="$RUNNER_TEMP/publish"
+          mkdir -p "$OUT"
+          # Each file is looked up by a fixed name and must be a plain file, not a link that could
+          # point somewhere else on this runner.
+          for name in australia-shortbread.pmtiles australia-shortbread.pmtiles.sha256 pmtiles-facts.txt; do
+            if [ -L "$IN/$name" ] || [ ! -f "$IN/$name" ]; then
+              echo "::error::artifact is missing $name or it is not a regular file"
+              exit 1
+            fi
+          done
+
+          # The published size and checksum are measured here, from the bytes about to be uploaded,
+          # never copied from the build job.
+          BYTES=$(stat -c%s "$IN/australia-shortbread.pmtiles")
+          SHA=$(sha256sum "$IN/australia-shortbread.pmtiles" | cut -d' ' -f1)
+          # The build job's checksum file is only compared, never published: a mismatch means the
+          # file changed between the two jobs, and is a reason to stop.
+          BUILD_SHA=$(head -c 200 "$IN/australia-shortbread.pmtiles.sha256" | cut -d' ' -f1)
+          if [ "$BUILD_SHA" != "$SHA" ]; then
+            echo "::error::archive checksum differs from the one the build job recorded"
+            exit 1
+          fi
+          printf '%s  %s\n' "$SHA" australia-shortbread.pmtiles > "$OUT/australia-shortbread.pmtiles.sha256"
+
+          # The facts file is read as text and each value must match its pattern in full before it
+          # is used. Bash's =~ anchors to the whole value, so a second line or a stray character
+          # fails the check rather than riding along into $GITHUB_ENV.
+          FACTS="$IN/pmtiles-facts.txt"
+          if [ "$(stat -c%s "$FACTS")" -gt 1024 ]; then
+            echo "::error::pmtiles-facts.txt is larger than expected"
+            exit 1
+          fi
+          PMTILES_VERSION=$(sed -n 's/^go_pmtiles_version=//p' "$FACTS")
+          PMTILES_SHA=$(sed -n 's/^go_pmtiles_sha256=//p' "$FACTS")
+          if [[ ! "$PMTILES_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::go-pmtiles version in the facts file is not a version"
+            exit 1
+          fi
+          if [[ ! "$PMTILES_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::go-pmtiles SHA-256 in the facts file is not a SHA-256"
+            exit 1
+          fi
+
+          {
+            echo "MAP_BYTES=$BYTES"
+            echo "MAP_SHA=$SHA"
+            echo "PMTILES_VERSION=$PMTILES_VERSION"
+            echo "PMTILES_SHA=$PMTILES_SHA"
+          } >> "$GITHUB_ENV"
+
       - name: Publish the release asset
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          OUT="$RUNNER_TEMP/map-out"
-          BYTES=$(stat -c%s "$OUT/australia-shortbread.pmtiles")
-          SHA=$(cut -d' ' -f1 < "$OUT/australia-shortbread.pmtiles.sha256")
+          IN="$RUNNER_TEMP/artifact"
+          OUT="$RUNNER_TEMP/publish"
+          BYTES="$MAP_BYTES"
+          SHA="$MAP_SHA"
 
           {
             echo "Offline map archive for Roadguard."
@@ -169,7 +303,8 @@ jobs:
 
           gh release view "$TAG" >/dev/null 2>&1 \
             || gh release create "$TAG" --title "Offline map: Australia" --notes-file "$OUT/notes.md"
-          gh release upload "$TAG" "$OUT/australia-shortbread.pmtiles" \
+          # The archive is uploaded from the artifact; its checksum file is the one this job wrote.
+          gh release upload "$TAG" "$IN/australia-shortbread.pmtiles" \
             "$OUT/australia-shortbread.pmtiles.sha256" --clobber
           gh release edit "$TAG" --notes-file "$OUT/notes.md"
 
@@ -183,9 +318,6 @@ jobs:
             echo "| SHA-256 | \`$SHA\` |"
             echo "| go-pmtiles | $PMTILES_VERSION, binary SHA-256 \`$PMTILES_SHA\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-
-          echo "MAP_BYTES=$BYTES" >> "$GITHUB_ENV"
-          echo "MAP_SHA=$SHA" >> "$GITHUB_ENV"
 
       - name: Update the app catalogue
         if: ${{ inputs.update_catalogue }}
