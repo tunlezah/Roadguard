@@ -200,13 +200,17 @@ private fun RecordingStatusChip(state: MainUiState) {
  * ### Over the lock screen
  *
  * The place's name ("Home") tells whoever holds a locked phone whose car this is and where they
- * live, so while locked the banner says only that the car is parked at a reminder place. The lock
- * state is not something Compose can observe, so it is re-read whenever the activity resumes, and
- * treated as locked from the moment it pauses: a screen that goes dark pauses the activity, so the
- * name is gone before the lock screen comes up and stays gone until a resume finds the phone
- * unlocked. An unlock done over the running screen shows the name at the banner's next
- * recomposition or the next resume, whichever comes first; until then it stays generic, which is
- * the safe direction.
+ * live, so while locked the banner says only that the car is parked at a reminder place.
+ *
+ * The banner treats itself as locked while the activity is paused, and otherwise asks the gate
+ * each time it composes. Paused covers the dangerous moment: a screen that goes dark pauses the
+ * activity, so the name is gone before the lock screen comes up. On resume the paused flag clears
+ * and the banner recomposes, reading the gate afresh: unlocked shows the name, locked keeps the
+ * generic text. The lock state itself is not observable by Compose, so an unlock done over the
+ * running screen (no pause, no resume) shows the name at the banner's next recomposition -- in
+ * practice the next change to its reminder status, which each chime makes by carrying a new
+ * time -- and until then the text stays generic, which is the safe direction. A lock that happens
+ * without the screen going dark is likewise picked up at the next recomposition.
  */
 @Composable
 fun ParkedReminderBanner(
@@ -217,12 +221,14 @@ fun ParkedReminderBanner(
 ) {
     val reminding = reminder as? ReminderStatus.Reminding ?: return
     val gate = LocalUnlockGate.current
-    var pausedOrLocked by remember(gate) { mutableStateOf(true) }
+    // Only "paused": the lock state is read below, afresh at every composition, so a resume that
+    // found the phone locked cannot latch the generic text after the driver unlocks.
+    var paused by remember(gate) { mutableStateOf(true) }
     LifecycleResumeEffect(gate) {
-        pausedOrLocked = gate.isLocked()
-        onPauseOrDispose { pausedOrLocked = true }
+        paused = false
+        onPauseOrDispose { paused = true }
     }
-    val locked = pausedOrLocked || gate.isLocked()
+    val locked = paused || gate.isLocked()
     Row(
         modifier = modifier
             .background(MaterialTheme.colorScheme.secondaryContainer)

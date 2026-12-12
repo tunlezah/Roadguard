@@ -357,4 +357,25 @@ class LocationRemindersUiTest {
         compose.onNodeWithText("Silence").performClick()
         assertThat(silenced).isEqualTo(1)
     }
+
+    @Test
+    fun `resumed while locked, then unlocked over the screen, the next recomposition shows the name`() {
+        val gate = FakeUnlockGate(locked = true)
+        var status by mutableStateOf<ReminderStatus>(ReminderStatus.Reminding(match, 0L))
+        compose.setContent {
+            CompositionLocalProvider(LocalUnlockGate provides gate) {
+                RoadguardTheme { ParkedReminderBanner(reminder = status, onSilence = {}, onOpen = {}) }
+            }
+        }
+        // The test activity is resumed, and the phone is locked: generic.
+        compose.onNodeWithText(RecordingNotifications.PUBLIC_PLACE_PHRASE, substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Home", substring = true).assertDoesNotExist()
+
+        // Unlocked over the running screen: no pause, no resume. The next chime gives the banner
+        // a new status, and with it a recomposition that reads the gate again.
+        gate.locked = false
+        compose.runOnIdle { status = ReminderStatus.Reminding(match, 60_000L) }
+
+        compose.onNodeWithText("Parked at Home", substring = true).assertIsDisplayed()
+    }
 }
