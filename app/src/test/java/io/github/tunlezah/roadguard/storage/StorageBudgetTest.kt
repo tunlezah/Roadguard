@@ -751,4 +751,27 @@ class StorageBudgetTest {
         assertThat(StorageBudget.quarantineToSacrifice(files, shortfallBytes = 120).map { it.name })
             .containsExactly("a", "b").inOrder()
     }
+
+    // ---------------------------------------------------------------- quarantine: protection
+
+    @Test
+    fun `a quarantined clip is exempt only while it is protected and the only copy`() {
+        // Protected, and no copy in the recordings folder: the damaged original is all there is.
+        assertThat(StorageBudget.quarantineExemptFromAutoDeletion(clipProtected = true, copyInRecordings = false)).isTrue()
+        // Protected, and salvage has written a playable copy that the sidecar now protects.
+        assertThat(StorageBudget.quarantineExemptFromAutoDeletion(clipProtected = true, copyInRecordings = true)).isFalse()
+        // Never protected: the ordinary lifetime, copy or no copy.
+        assertThat(StorageBudget.quarantineExemptFromAutoDeletion(clipProtected = false, copyInRecordings = false)).isFalse()
+        assertThat(StorageBudget.quarantineExemptFromAutoDeletion(clipProtected = false, copyInRecordings = true)).isFalse()
+    }
+
+    @Test
+    fun `a quarantined file is held since the later of its own time and its marker's`() {
+        // The volume refused the restamp: the file keeps the clip's old time, the marker has today.
+        assertThat(StorageBudget.quarantineHeldSince(fileModifiedEpochMs = 1 * day, markerEpochMs = 40 * day)).isEqualTo(40 * day)
+        // A marker older than the file (left by an earlier file of the same name) cannot age it.
+        assertThat(StorageBudget.quarantineHeldSince(fileModifiedEpochMs = 40 * day, markerEpochMs = 1 * day)).isEqualTo(40 * day)
+        // No marker: the file's own time.
+        assertThat(StorageBudget.quarantineHeldSince(fileModifiedEpochMs = 7 * day, markerEpochMs = null)).isEqualTo(7 * day)
+    }
 }

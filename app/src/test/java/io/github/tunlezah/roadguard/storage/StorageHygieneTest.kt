@@ -346,6 +346,192 @@ class StorageHygieneTest {
         assertThat(storage.hasProtectionSidecar("RG_kept.mp4")).isFalse()
     }
 
+    // ── Quarantine: protection under a numbered name, and after salvage ─────────────────
+
+    /** A clip of [name] quarantined through [StorageManager.quarantine], as the reconciler does. */
+    private fun quarantineClip(name: String, lastWritten: Long = wallNow - 1 * DAY): File {
+        val clip = File(layout.recordings, name).apply {
+            writeText("no index")
+            setLastModified(lastWritten)
+        }
+        return storage.quarantine(clip)!!
+    }
+
+    @Test
+    fun `a protected clip quarantined under a numbered name is never aged out or sacrificed`() = runBlocking<Unit> {
+        // An earlier file of the same name already sits in quarantine, so this one becomes X.1.mp4;
+        // its sidecar is still named after the clip.
+        quarantined("RG_x.mp4", 10, wallNow)
+        val moved = quarantineClip("RG_x.mp4")
+        assertThat(moved.name).isEqualTo("RG_x.1.mp4")
+        storage.writeProtectionSidecar("RG_x.mp4", "impact", eventId = 3, atEpochMs = 1L)
+
+        wallNow += 30 * DAY
+        storage.ageOutQuarantine()
+        assertThat(moved.exists()).isTrue()
+
+        // Under pressure, too: two clips the loop keeps, 100 MiB short of the reserve, and the
+        // protected file is the only thing quarantine could give.
+        File(layout.quarantine, "RG_x.mp4").delete()
+        RandomAccessFile(moved, "rw").use { it.setLength(200 * MIB) }
+        insertClip("RG_1.mp4", startedAt = 1L, sizeBytes = 500 * MIB)
+        insertClip("RG_2.mp4", startedAt = 2L, sizeBytes = 500 * MIB)
+        val reserve = StorageBudget.reserveFor(32 * GIB)
+        val outcome = storage.runCleanup(assessment(loopUsed = 1000 * MIB, free = reserve - 100 * MIB))
+
+        assertThat(outcome.quarantineFilesDeleted).isEqualTo(0)
+        assertThat(moved.exists()).isTrue()
+    }
+
+    @Test
+    fun `a protected original whose clip was salvaged ages out like any other`() {
+        val moved = quarantineClip("RG_s.mp4")
+        storage.writeProtectionSidecar("RG_s.mp4", "impact", eventId = 4, atEpochMs = 1L)
+        // Salvage wrote a playable copy under the clip's own name; the sidecar protects that now.
+        File(layout.recordings, "RG_s.mp4").writeText("rebuilt")
+
+        wallNow += 13 * DAY
+        storage.ageOutQuarantine()
+        assertThat(moved.exists()).isTrue()
+
+        wallNow += 2 * DAY
+        storage.ageOutQuarantine()
+        assertThat(moved.exists()).isFalse()
+        // The copy and its protection are untouched.
+        assertThat(File(layout.recordings, "RG_s.mp4").exists()).isTrue()
+        assertThat(storage.hasProtectionSidecar("RG_s.mp4")).isTrue()
+    }
+
+    @Test
+    fun `a protected original whose clip was salvaged gives way under pressure`() = runBlocking<Unit> {
+        insertClip("RG_1.mp4", startedAt = 1L, sizeBytes = 500 * MIB)
+        insertClip("RG_2.mp4", startedAt = 2L, sizeBytes = 500 * MIB)
+        val reserve = StorageBudget.reserveFor(32 * GIB)
+        quarantined("RG_old.mp4", 200 * MIB, wallNow - 9 * DAY)
+        storage.writeProtectionSidecar("RG_old.mp4", "impact", eventId = 1, atEpochMs = 1L)
+        File(layout.recordings, "RG_old.mp4").writeText("rebuilt")
+
+        val outcome = storage.runCleanup(assessment(loopUsed = 1000 * MIB, free = reserve - 100 * MIB))
+
+        assertThat(outcome.quarantineFilesDeleted).isEqualTo(1)
+        assertThat(File(layout.quarantine, "RG_old.mp4").exists()).isFalse()
+        assertThat(File(layout.recordings, "RG_old.mp4").exists()).isTrue()
+        assertThat(storage.hasProtectionSidecar("RG_old.mp4")).isTrue()
+    }
+
+    @Test
+    fun `emptying quarantine keeps the protection of a salvaged copy`() {
+        quarantineClip("RG_s.mp4")
+        storage.writeProtectionSidecar("RG_s.mp4", "impact", eventId = 4, atEpochMs = 1L)
+        File(layout.recordings, "RG_s.mp4").writeText("rebuilt")
+
+        val outcome = storage.deleteAllQuarantined()
+
+        assertThat(outcome.filesDeleted).isEqualTo(1)
+        assertThat(layout.quarantine.list()!!.toList()).isEmpty()
+        assertThat(storage.hasProtectionSidecar("RG_s.mp4")).isTrue()
+    }
+
+    @Test
+    fun `emptying quarantine removes the sidecar of a numbered file whose clip is gone`() {
+        // Only the numbered file is left in quarantine, so only the name mapping finds the clip.
+        quarantined("RG_x.mp4", 10, wallNow)
+        val moved = quarantineClip("RG_x.mp4")
+        File(layout.quarantine, "RG_x.mp4").delete()
+        assertThat(moved.name).isEqualTo("RG_x.1.mp4")
+        storage.writeProtectionSidecar("RG_x.mp4", "manual", eventId = null, atEpochMs = 1L)
+
+        val outcome = storage.deleteAllQuarantined()
+
+        assertThat(outcome.filesDeleted).isEqualTo(1)
+        assertThat(storage.hasProtectionSidecar("RG_x.mp4")).isFalse()
+    }
+
+    // ── Quarantine: a volume that refuses the restamp ───────────────────────────────────
+
+    private fun storageRefusingTimestamps() = StorageManager(
+        context,
+        database.segments(),
+        database.trips(),
+        initialLayout = layout,
+        wallClock = { wallNow },
+        elapsedClock = { elapsedNow },
+        setModifiedTime = { _, _ -> false },
+    )
+
+    @Test
+    fun `when the restamp is refused the two weeks still run from the day of quarantine`() {
+        val refusing = storageRefusingTimestamps()
+        // Last written forty days ago, and the volume will not change that.
+        val clip = File(layout.recordings, "RG_old.mp4").apply {
+            writeText("no index")
+            setLastModified(wallNow - 40 * DAY)
+        }
+        val quarantinedAt = wallNow
+
+        val moved = refusing.quarantine(clip)!!
+        assertThat(moved.lastModified()).isLessThan(quarantinedAt - 14 * DAY)
+
+        refusing.ageOutQuarantine()
+        assertThat(moved.exists()).isTrue()
+
+        wallNow = quarantinedAt + 14 * DAY
+        refusing.ageOutQuarantine()
+        assertThat(moved.exists()).isTrue()
+
+        wallNow = quarantinedAt + 14 * DAY + 1
+        val outcome = refusing.ageOutQuarantine()
+        assertThat(outcome.filesDeleted).isEqualTo(1)
+        assertThat(moved.exists()).isFalse()
+        // The marker goes with its file.
+        assertThat(layout.quarantine.list()!!.toList()).isEmpty()
+    }
+
+    @Test
+    fun `a quarantine marker is never counted or listed as footage`() {
+        val refusing = storageRefusingTimestamps()
+        val clip = File(layout.recordings, "RG_m.mp4").apply {
+            writeText("0123456789")
+            setLastModified(wallNow - 40 * DAY)
+        }
+
+        val moved = refusing.quarantine(clip)!!
+
+        assertThat(File(layout.quarantine, StorageLayout.quarantineMarkerName(moved.name)).exists()).isTrue()
+        val listed = refusing.quarantinedFiles()
+        assertThat(listed.map { it.name }).containsExactly("RG_m.mp4")
+        assertThat(listed.single().sizeBytes).isEqualTo(10)
+        assertThat(listed.single().modifiedEpochMs).isEqualTo(wallNow)
+
+        val outcome = refusing.deleteAllQuarantined()
+        assertThat(outcome.filesDeleted).isEqualTo(1)
+        assertThat(outcome.bytesFreed).isEqualTo(10)
+        assertThat(layout.quarantine.list()!!.toList()).isEmpty()
+    }
+
+    @Test
+    fun `a successful restamp leaves no marker, and clears a stale one`() {
+        File(layout.quarantine, StorageLayout.quarantineMarkerName("RG_n.mp4")).writeText("1")
+        val clip = File(layout.recordings, "RG_n.mp4").apply { writeText("x") }
+
+        val moved = storage.quarantine(clip)!!
+
+        assertThat(layout.quarantine.list()!!.toList()).containsExactly(moved.name)
+        assertThat(storage.quarantinedFiles().single().modifiedEpochMs / 1000).isEqualTo(wallNow / 1000)
+    }
+
+    @Test
+    fun `a marker whose file has gone is cleared by the age-out`() {
+        File(layout.quarantine, StorageLayout.quarantineMarkerName("RG_gone.mp4")).writeText("${wallNow - DAY}")
+        quarantined("RG_kept.mp4", 10, wallNow)
+        File(layout.quarantine, StorageLayout.quarantineMarkerName("RG_kept.mp4")).writeText("$wallNow")
+
+        storage.ageOutQuarantine()
+
+        assertThat(layout.quarantine.list()!!.toList())
+            .containsExactly("RG_kept.mp4", StorageLayout.quarantineMarkerName("RG_kept.mp4"))
+    }
+
     private companion object {
         const val MIB = 1024L * 1024
         const val GIB = 1024L * MIB

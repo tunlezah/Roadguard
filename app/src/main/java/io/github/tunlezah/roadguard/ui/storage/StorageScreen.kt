@@ -60,6 +60,7 @@ import io.github.tunlezah.roadguard.data.SegmentEntity
 import io.github.tunlezah.roadguard.map.MapPackage
 import androidx.compose.material3.LinearProgressIndicator
 import io.github.tunlezah.roadguard.map.MapInstallState
+import io.github.tunlezah.roadguard.storage.CleanupOutcome
 import io.github.tunlezah.roadguard.storage.StorageState
 import io.github.tunlezah.roadguard.storage.StorageVolumeOption
 import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
@@ -117,9 +118,21 @@ fun StorageScreen(
     )
 }
 
+/**
+ * The screen itself, given its state and its commands.
+ *
+ * Every command that removes footage or its protection -- unprotecting a clip, deleting one,
+ * "Free space now", a new loop budget (a smaller one is deleted down to at the next clean-up), and
+ * emptying quarantine -- runs through [LocalUnlockGate]. The screen can only be opened after an
+ * unlock, and leaving the phone to lock resets the way back to it, so with the phone unlocked this
+ * changes nothing anyone can see. It is the second lock: should this screen ever be on show over
+ * the lock screen, it still cannot destroy footage without the owner's PIN. Where a confirmation
+ * comes first, the unlock is asked for after it, so a cancelled dialog never brings up the PIN
+ * prompt for nothing.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun StorageContent(
+internal fun StorageContent(
     state: StorageUiState,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
@@ -135,6 +148,7 @@ private fun StorageContent(
     onActionShown: () -> Unit,
     onDeleteQuarantined: () -> Unit,
 ) {
+    val unlockGate = LocalUnlockGate.current
     val snackbarHostState = remember { SnackbarHostState() }
     val clipDateFormat = remember { SimpleDateFormat("EEE d MMM yyyy, HH:mm", Locale.getDefault()) }
     var pendingUnprotect by remember { mutableStateOf<SegmentEntity?>(null) }
@@ -206,8 +220,10 @@ private fun StorageContent(
             }
 
             item { FiguresSection(state) }
-            item { FreeSpaceSection(state, onFreeSpaceNow) }
-            item { LoopBudgetSection(state, onSetLoopBudget) }
+            item { FreeSpaceSection(state, onFreeSpaceNow = { unlockGate.runWhenUnlocked(onFreeSpaceNow) }) }
+            item {
+                LoopBudgetSection(state, onSetLoopBudget = { bytes -> unlockGate.runWhenUnlocked { onSetLoopBudget(bytes) } })
+            }
 
             if (state.volumes.size > 1) {
                 item { VolumeSection(state.volumes, onChooseVolume) }
@@ -257,8 +273,8 @@ private fun StorageContent(
                 "footage. Nothing is deleted right now.",
             confirmLabel = "Unprotect",
             onConfirm = {
-                onUnprotect(segment.id)
                 pendingUnprotect = null
+                unlockGate.runWhenUnlocked { onUnprotect(segment.id) }
             },
             onDismiss = { pendingUnprotect = null },
         )
@@ -272,8 +288,8 @@ private fun StorageContent(
                 "undone.",
             confirmLabel = "Delete",
             onConfirm = {
-                onDeleteProtected(segment.id)
                 pendingDelete = null
+                unlockGate.runWhenUnlocked { onDeleteProtected(segment.id) }
             },
             onDismiss = { pendingDelete = null },
         )
@@ -528,7 +544,8 @@ private fun FreeSpaceSection(state: StorageUiState, onFreeSpaceNow: () -> Unit) 
         Text(
             text = if (pending > 0L) {
                 "The loop is over its budget by about ${formatBytes(pending)}. Cleaning up now " +
-                    "deletes the oldest unprotected clips until it fits."
+                    "deletes the oldest unprotected clips until it fits. If the phone is still " +
+                    "short of room after that, unreadable files in quarantine go next."
             } else {
                 "The loop is inside its budget, so there is nothing for a clean-up to delete. " +
                     "Protected clips are never deleted by a clean-up."
@@ -586,9 +603,9 @@ private fun VolumeSection(volumes: List<StorageVolumeOption>, onChooseVolume: (S
             )
         }
         Notice(
-            text = "Changing this only affects new recordings. Roadguard never moves a video file " +
-                "after it is written, so footage you already have stays on the volume it was " +
-                "recorded to.",
+            text = "Changing this only affects new recordings. Roadguard never moves footage " +
+                "from one volume to another, so footage you already have stays on the volume it " +
+                "was recorded to.",
             iconRes = R.drawable.ic_help_outline,
             container = MaterialTheme.colorScheme.surfaceContainerHigh,
             content = MaterialTheme.colorScheme.onSurface,
@@ -830,7 +847,9 @@ private fun QuarantineSection(state: StorageUiState, onDeleteQuarantined: () -> 
                 "unverified clip may still be the one that matters. Each is deleted " +
                 "automatically after two weeks, or sooner if the phone runs out of room once " +
                 "the loop has given up all it can. A protected clip is never deleted " +
-                "automatically.",
+                "automatically while it is the only copy. Once Roadguard has rebuilt a " +
+                "playable copy of it among your recordings, that copy stays protected and the " +
+                "damaged original is deleted like any other unreadable file.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1046,10 +1065,8 @@ private fun mapInstallDescription(state: MapInstallState): String = when (state)
     is MapInstallState.Failed -> state.reason.message
 }
 
-private fun messageFor(action: StorageAction): String = when (action) {
-    is StorageAction.Cleaned ->
-        "Freed ${formatBytes(action.outcome.bytesFreed)} by deleting " +
-            "${action.outcome.filesDeleted} old clip(s)"
+internal fun messageFor(action: StorageAction): String = when (action) {
+    is StorageAction.Cleaned -> cleanedMessage(action.outcome)
 
     is StorageAction.NothingToClean -> "Nothing to delete - the loop is inside its budget"
 
@@ -1067,4 +1084,19 @@ private fun messageFor(action: StorageAction): String = when (action) {
     is StorageAction.QuarantineDeleteFailed ->
         "Some unreadable files could not be deleted; they are still on the device"
     is StorageAction.Message -> action.text
+}
+
+/**
+ * What a clean-up deleted, in words: loop clips and unreadable files from quarantine are named
+ * apart, because they are different losses, and the space freed is the two together.
+ */
+private fun cleanedMessage(outcome: CleanupOutcome): String {
+    val freed = formatBytes(outcome.bytesFreed + outcome.quarantineBytesFreed)
+    val clips = "${outcome.filesDeleted} old clip(s)"
+    val unreadable = "${outcome.quarantineFilesDeleted} unreadable file(s) from quarantine"
+    return when {
+        outcome.quarantineFilesDeleted == 0 -> "Freed $freed by deleting $clips"
+        outcome.filesDeleted == 0 -> "Freed $freed by deleting $unreadable"
+        else -> "Freed $freed by deleting $clips and $unreadable"
+    }
 }

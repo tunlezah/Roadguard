@@ -23,6 +23,7 @@ import io.github.tunlezah.roadguard.storage.StorageManager
 import io.github.tunlezah.roadguard.storage.Mp4Inspector
 import io.github.tunlezah.roadguard.storage.ReconcileReport
 import io.github.tunlezah.roadguard.storage.StorageState
+import io.github.tunlezah.roadguard.thermal.ThermalPlan
 import io.github.tunlezah.roadguard.thermal.ThermalSignalSource
 import io.github.tunlezah.roadguard.thermal.ThermalSource
 import io.github.tunlezah.roadguard.weather.WeatherRepository
@@ -388,10 +389,7 @@ class DiagnosticsCollector(
                 DiagnosticsEntry("Signals available", source.describeCapability, Provenance.PlatformReported),
                 DiagnosticsEntry(
                     "Active plan",
-                    recordingController.thermalPlan.value.let { plan ->
-                        "quality -${plan.qualityStepDown}, bitrate x${plan.bitrateScale}, " +
-                            "map ${plan.mapRenderBudget.label}, overlay ${yesNo(plan.allowVideoOverlay)}"
-                    },
+                    describeActivePlan(recordingController.thermalPlan.value),
                     Provenance.Inferred,
                 ),
             ),
@@ -492,9 +490,11 @@ class DiagnosticsCollector(
                     ),
                 )
                 add(DiagnosticsEntry("Events recorded", "${events.count()}", Provenance.Measured))
-                val quarantineFiles = storageManager.layout.quarantine
-                    .listFiles { file -> file.isFile }
-                    ?.sortedByDescending { it.lastModified() }.orEmpty()
+                // Listed through the storage manager, so the timestamp markers quarantine keeps
+                // beside some files are not counted as clips, and each time shown is the time the
+                // file has been held since -- the one its two weeks run from.
+                val quarantineFiles = storageManager.quarantinedFiles().sortedByDescending { it.modifiedEpochMs }
+                val quarantineDir = storageManager.layout.quarantine
                 add(
                     DiagnosticsEntry(
                         "Quarantined files",
@@ -511,7 +511,8 @@ class DiagnosticsCollector(
                     add(
                         DiagnosticsEntry(
                             "  Clip ${index + 1}",
-                            "${Mp4Inspector.inspect(file).summary}, ${mib(file.length())}, ${READABLE_STAMP.format(Date(file.lastModified()))}",
+                            "${Mp4Inspector.inspect(File(quarantineDir, file.name)).summary}, ${mib(file.sizeBytes)}, " +
+                                READABLE_STAMP.format(Date(file.modifiedEpochMs)),
                             Provenance.Measured,
                             EntrySeverity.Warning,
                         ),
@@ -815,6 +816,17 @@ class DiagnosticsCollector(
         const val QUARANTINE_LISTING_LIMIT = 20
     }
 }
+
+/**
+ * The "Active plan" line: every mitigation the thermal and power policy can set, in one line.
+ * Pure, so a field the policy gains cannot quietly go missing from the report again.
+ */
+internal fun describeActivePlan(plan: ThermalPlan): String =
+    "quality -${plan.qualityStepDown}, bitrate x${plan.bitrateScale}, " +
+        "map ${plan.mapRenderBudget.label}, overlay ${if (plan.allowVideoOverlay) "yes" else "no"}, " +
+        "dim display ${if (plan.dimDisplay) "yes" else "no"}, " +
+        // "none" is the driver's own segment length, uncapped.
+        "segment cap ${plan.maxSegmentSeconds?.let { "$it s" } ?: "none"}"
 
 /**
  * The diagnostics rows for [facts]. Pure, so the wording and which rows are warnings are tested.

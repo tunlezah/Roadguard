@@ -41,6 +41,11 @@ class StorageManager(
     private val wallClock: () -> Long = System::currentTimeMillis,
     /** Monotonic clock, for how often the quarantine age-out runs. */
     private val elapsedClock: () -> Long = SystemClock::elapsedRealtime,
+    /**
+     * Sets a file's modification time and says whether the volume allowed it. A parameter so
+     * tests can play a volume that refuses, which is what [quarantine]'s marker is for.
+     */
+    private val setModifiedTime: (File, Long) -> Boolean = { file, epochMs -> file.setLastModified(epochMs) },
 ) {
     private val _assessment = MutableStateFlow<StorageAssessment?>(null)
     val assessment: StateFlow<StorageAssessment?> = _assessment.asStateFlow()
@@ -290,26 +295,83 @@ class StorageManager(
     @Volatile
     private var lastQuarantineAgeOutAt: Long? = null
 
-    /** The files now in quarantine, with the facts the age-out and pressure rules go by. */
+    /**
+     * The files now in quarantine, with the facts the age-out and pressure rules go by. The
+     * timestamp markers kept beside some of them are not footage and are not listed; a file's
+     * [QuarantinedFile.modifiedEpochMs] is the time it has been held since
+     * ([StorageBudget.quarantineHeldSince]), which takes its marker into account.
+     */
     fun quarantinedFiles(): List<QuarantinedFile> =
-        quarantineFileList().map { QuarantinedFile(it.name, it.length(), it.lastModified()) }
+        quarantineFileList().map { file ->
+            QuarantinedFile(
+                name = file.name,
+                sizeBytes = file.length(),
+                modifiedEpochMs = StorageBudget.quarantineHeldSince(file.lastModified(), markerTime(file.name)),
+            )
+        }
 
     /** Resolved without creating it: maintenance that finds no directory has nothing to do. */
     private val quarantineDir: File get() = File(layout.root, StorageBucket.Quarantine.dirName)
 
+    /** Quarantined footage: every file in the directory except the timestamp markers. */
     private fun quarantineFileList(): List<File> =
-        quarantineDir.listFiles { file -> file.isFile }?.toList().orEmpty()
+        quarantineDir.listFiles { file -> file.isFile && !StorageLayout.isQuarantineMarker(file.name) }
+            ?.toList()
+            .orEmpty()
+
+    private fun markerFor(quarantinedName: String): File =
+        File(quarantineDir, StorageLayout.quarantineMarkerName(quarantinedName))
 
     /**
-     * Whether automatic maintenance must leave a quarantined file alone.
+     * The quarantine time [quarantine] recorded for [quarantinedName] in its marker, or null when
+     * there is no marker. The marker holds the time as text, written from the same clock the
+     * age-out reads; a marker whose text cannot be read still has its own creation time, which is
+     * the moment it was written.
+     */
+    private fun markerTime(quarantinedName: String): Long? {
+        val marker = markerFor(quarantinedName)
+        if (!marker.isFile) return null
+        return runCatching { marker.readText().trim().toLongOrNull() }.getOrNull() ?: marker.lastModified()
+    }
+
+    /** Deletes markers whose file has gone, whichever way it went. */
+    private fun removeOrphanMarkers() {
+        val markers = quarantineDir.listFiles { file -> file.isFile && StorageLayout.isQuarantineMarker(file.name) }
+            ?: return
+        for (marker in markers) {
+            val owner = marker.name.removeSuffix(StorageLayout.QUARANTINE_MARKER_SUFFIX)
+            if (!File(quarantineDir, owner).exists() && !marker.delete()) {
+                Log.w(TAG, "could not delete quarantine marker ${marker.name}")
+            }
+        }
+    }
+
+    /**
+     * Whether automatic maintenance -- the age-out and the pressure trim -- must leave a
+     * quarantined file alone.
      *
      * A clip can be protected -- by an impact, or by the user -- and still end up in quarantine,
      * when the phone died before it was finalised. Its protection sidecar stays in the recordings
-     * directory under the clip's name. Protected footage is never deleted automatically, here as
-     * in the loop, so a quarantined file with a sidecar of the same name is skipped by the age-out
-     * and by the pressure trim. Only the user's own "delete unreadable files" removes it.
+     * directory under the clip's own name, which is not always the quarantined file's name:
+     * quarantine numbers a file whose name is already taken there (`X.mp4` becomes `X.1.mp4`), so
+     * the sidecar is looked up under the name the file was quarantined from
+     * ([StorageLayout.originalNameOfQuarantined]), and under its own name too, in case the clip
+     * was really called that.
+     *
+     * Protected footage is never deleted automatically, here as in the loop, so a file whose clip
+     * is protected is skipped -- but only while it is the only copy. Once salvage has written a
+     * playable copy under the clip's name in the recordings folder, the sidecar protects that
+     * copy, and the damaged original follows the ordinary quarantine lifetime
+     * ([StorageBudget.quarantineExemptFromAutoDeletion]). The user's own "delete unreadable files"
+     * removes every file, exempt or not.
      */
-    private fun isProtectedQuarantine(name: String): Boolean = hasProtectionSidecar(name)
+    private fun isProtectedQuarantine(name: String): Boolean =
+        StorageLayout.quarantineNameCandidates(name).any { clip ->
+            StorageBudget.quarantineExemptFromAutoDeletion(
+                clipProtected = hasProtectionSidecar(clip),
+                copyInRecordings = layout.file(StorageBucket.Recordings, clip).exists(),
+            )
+        }
 
     private fun maybeAgeOutQuarantine() {
         val now = elapsedClock()
@@ -322,13 +384,14 @@ class StorageManager(
     }
 
     /**
-     * Deletes quarantined files older than [StorageBudget.QUARANTINE_MAX_AGE_MS], by their
-     * modification time. Normally run from [refresh] on its own schedule; public for tests.
+     * Deletes quarantined files held longer than [StorageBudget.QUARANTINE_MAX_AGE_MS], by the
+     * time they were quarantined (their modification time, or their marker's if that is later).
+     * Normally run from [refresh] on its own schedule; public for tests.
      */
     fun ageOutQuarantine(): QuarantineOutcome = synchronized(quarantineLock) {
         val expired = StorageBudget.expiredQuarantine(quarantinedFiles(), wallClock())
             .filterNot { isProtectedQuarantine(it.name) }
-        deleteQuarantined(expired.map { it.name })
+        deleteQuarantined(expired.map { it.name }).also { removeOrphanMarkers() }
     }
 
     private fun sacrificeQuarantine(shortfallBytes: Long): QuarantineOutcome = synchronized(quarantineLock) {
@@ -345,32 +408,44 @@ class StorageManager(
      * user is choosing to discard what Roadguard could not verify. The caller is responsible for
      * the unlock and the confirmation.
      *
-     * A protection sidecar left with no clip of its name in the recordings directory is removed
-     * with it, so a marker for footage that no longer exists does not linger.
+     * The protection sidecar of a deleted file's clip -- found under the name it was quarantined
+     * from, as [isProtectedQuarantine] finds it -- goes with it, so a marker for footage that no
+     * longer exists does not linger. It stays whenever the footage still exists somewhere: a file
+     * of the clip's name in the recordings directory (a salvaged copy, which the sidecar now
+     * protects), or another file in quarantine from the same clip that would not delete.
      */
     fun deleteAllQuarantined(): QuarantineOutcome = synchronized(quarantineLock) {
         val names = quarantineFileList().map { it.name }
         deleteQuarantined(names).also {
-            for (name in names) {
-                if (File(quarantineDir, name).exists()) continue
-                if (hasProtectionSidecar(name) && !layout.file(StorageBucket.Recordings, name).exists()) {
-                    removeProtectionSidecar(name)
+            removeOrphanMarkers()
+            val stillHeld = quarantineFileList().flatMap { StorageLayout.quarantineNameCandidates(it.name) }.toSet()
+            val clips = names.flatMap { StorageLayout.quarantineNameCandidates(it) }.toSet()
+            for (clip in clips) {
+                if (clip in stillHeld) continue
+                if (hasProtectionSidecar(clip) && !layout.file(StorageBucket.Recordings, clip).exists()) {
+                    removeProtectionSidecar(clip)
                 }
             }
         }
     }
 
+    /** Deletes each named quarantined file and its timestamp marker, if it has one. */
     private fun deleteQuarantined(names: List<String>): QuarantineOutcome {
         var files = 0
         var bytes = 0L
         var failed = 0
         for (name in names) {
             val file = File(quarantineDir, name)
-            if (!file.exists()) continue
+            if (!file.exists()) {
+                markerFor(name).delete()
+                continue
+            }
             val size = file.length()
             if (file.delete()) {
                 files++
                 bytes += size
+                // A marker outliving its file would hand its time to the next file of that name.
+                markerFor(name).let { marker -> if (marker.exists() && !marker.delete()) Log.w(TAG, "could not delete ${marker.name}") }
             } else {
                 failed++
                 Log.w(TAG, "could not delete quarantined $name")
@@ -477,23 +552,56 @@ class StorageManager(
 
     fun hasProtectionSidecar(fileName: String): Boolean = layout.protectionSidecar(fileName).exists()
 
+    /**
+     * Moves [file] into quarantine and returns where it now is, or null when it could not be
+     * moved (it is then left where it was).
+     */
     fun quarantine(file: File): File? {
         layout.quarantine.mkdirs()
         // rename(2) silently replaces an existing target, which would destroy a file quarantined
-        // earlier under the same name. Quarantine exists to keep footage, so find a free name.
-        var target = File(layout.quarantine, file.name)
+        // earlier under the same name. Quarantine exists to keep footage, so find a free name --
+        // and when every numbered name is taken, refuse rather than replace one.
         var attempt = 0
-        while (target.exists() && attempt < 100) {
+        var target = File(layout.quarantine, StorageLayout.quarantineName(file.name, attempt))
+        while (target.exists() && attempt < StorageLayout.MAX_QUARANTINE_ATTEMPT) {
             attempt++
-            target = File(layout.quarantine, "${file.nameWithoutExtension}.$attempt.${file.extension}")
+            target = File(layout.quarantine, StorageLayout.quarantineName(file.name, attempt))
+        }
+        if (target.exists()) {
+            Log.w(TAG, "no free quarantine name for ${file.name}; leaving it where it is")
+            return null
         }
         if (!file.renameTo(target)) return null
-        // The age-out goes by modification time, and a rename keeps the clip's own. Restamp it so
-        // the two weeks run from the day the file was held back, not the day it was recorded --
-        // otherwise a clip found at start-up after a long gap would be deleted at the very next
-        // check, before anyone could look at it. Only the timestamp changes, never the bytes.
-        runCatching { target.setLastModified(wallClock()) }
+        stampQuarantineTime(target)
         return target
+    }
+
+    /**
+     * Records when [target] was quarantined.
+     *
+     * The age-out goes by modification time, and a rename keeps the clip's own. Restamp it so the
+     * two weeks run from the day the file was held back, not the day it was recorded -- otherwise
+     * a clip found at start-up after a long gap would be deleted at the very next check, before
+     * anyone could look at it, perhaps while salvage is still reading it. Only the timestamp
+     * changes, never the bytes.
+     *
+     * A volume can refuse the restamp (`setLastModified` returns false; some removable cards and
+     * FUSE layers do). The time is then written into a marker beside the file instead, which
+     * [quarantinedFiles] reads back, so the two weeks still start today. If even the marker cannot
+     * be written there is nothing else to record it in; that is logged.
+     */
+    private fun stampQuarantineTime(target: File) {
+        val now = wallClock()
+        val marker = File(target.parentFile, StorageLayout.quarantineMarkerName(target.name))
+        val stamped = runCatching { setModifiedTime(target, now) }.getOrDefault(false)
+        if (stamped) {
+            // A marker left by an earlier file of this name would otherwise speak for this one.
+            if (marker.exists() && !marker.delete()) Log.w(TAG, "could not delete stale ${marker.name}")
+            return
+        }
+        runCatching { marker.writeText(now.toString()) }
+            .onSuccess { Log.i(TAG, "volume refused to restamp ${target.name}; quarantine time kept in a marker") }
+            .onFailure { Log.w(TAG, "could not record the quarantine time of ${target.name}", it) }
     }
 
     fun mapBytes(): Long = directorySize(layout.maps)

@@ -197,6 +197,35 @@ object StorageBudget {
         files.filter { it.modifiedEpochMs > 0L && nowEpochMs - it.modifiedEpochMs > QUARANTINE_MAX_AGE_MS }
 
     /**
+     * The time a quarantined file's lifetime runs from: the later of its own modification time and
+     * the time its quarantine marker recorded, if it has one.
+     *
+     * Quarantining restamps the file, but a volume can refuse that; the file then still carries
+     * the clip's own time, which may be weeks old, and a marker holds the real quarantine time
+     * instead. The later of the two is taken so that neither a refused restamp nor a marker left
+     * over from an earlier file of the same name can make a file look older than it is.
+     */
+    fun quarantineHeldSince(fileModifiedEpochMs: Long, markerEpochMs: Long?): Long =
+        max(fileModifiedEpochMs, markerEpochMs ?: 0L)
+
+    /**
+     * Whether automatic maintenance -- the age-out and the pressure trim -- must leave a
+     * quarantined file alone.
+     *
+     * Protected footage is never deleted automatically, and a protected clip can end up in
+     * quarantine when the phone died before it was finalised. But once salvage has rebuilt the
+     * clip, a playable copy stands in the recordings folder under the clip's name and the
+     * protection sidecar, named after the clip, protects that copy. The damaged original is then
+     * no longer the only copy of protected footage, and keeping it for ever would let it hold its
+     * space however full the volume became. So it is exempt only while it *is* the only copy.
+     *
+     * @param clipProtected a protection sidecar exists for the clip the file was quarantined from.
+     * @param copyInRecordings a file of the clip's name exists in the recordings folder.
+     */
+    fun quarantineExemptFromAutoDeletion(clipProtected: Boolean, copyInRecordings: Boolean): Boolean =
+        clipProtected && !copyInRecordings
+
+    /**
      * Free space still missing after the loop has given up what it can, and that only deleting
      * something outside the loop could supply.
      *
