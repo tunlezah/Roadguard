@@ -58,6 +58,102 @@ class GpxWriterTest {
         assertThat(document.getElementsByTagName("name").item(0).textContent).isEqualTo("first run")
     }
 
+    private fun trackWithPoints(count: Int): java.io.File {
+        val file = folder.newFile("cut.gpx")
+        GpxWriter(file).use { writer ->
+            writer.open("cut off")
+            repeat(count) { i -> writer.append(-35.0 - i / 1000.0, 149.0, 600.0, 1_000L * (i + 1), 10f, 5f, 8) }
+        }
+        return file
+    }
+
+    @Test
+    fun `reopening an intact track neither repairs nor rewrites it`() {
+        val file = trackWithPoints(3)
+        val before = file.readBytes()
+
+        val writer = GpxWriter(file)
+        writer.open("ignored")
+        writer.close()
+
+        assertThat(writer.repairedOnOpen).isFalse()
+        assertThat(file.readBytes()).isEqualTo(before)
+    }
+
+    @Test
+    fun `a track cut off mid-point is resumed after its last whole point`() {
+        val file = trackWithPoints(3)
+        val text = file.readText()
+        // Power lost part-way through the third point: no closing tags, half a point.
+        val cutAt = text.lastIndexOf("<time>")
+        file.writeText(text.substring(0, cutAt))
+
+        GpxWriter(file).use {
+            it.open("ignored")
+            assertThat(it.repairedOnOpen).isTrue()
+            it.append(-36.0, 150.0, null, 9_000L, null, null, null)
+        }
+
+        val document = parse(file.readText())
+        assertThat(document.getElementsByTagName("trkpt").length).isEqualTo(3)
+        assertThat(GpxWriter.readPoints(file).last()).isEqualTo(-36.0 to 150.0)
+        assertThat(file.readText()).endsWith(GpxWriter.FOOTER)
+    }
+
+    @Test
+    fun `a track ending in zero bytes or half its closing tags keeps every whole point`() {
+        for (tail in listOf(ByteArray(8192), "    </trkseg>\n  </tr".toByteArray())) {
+            val file = trackWithPoints(4)
+            val text = file.readText()
+            val body = text.substring(0, text.length - GpxWriter.FOOTER.length).toByteArray()
+            file.writeBytes(body + tail)
+
+            GpxWriter(file).use { it.open("ignored") }
+
+            assertThat(parse(file.readText()).getElementsByTagName("trkpt").length).isEqualTo(4)
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `a track cut off before its first point is reopened as an empty track`() {
+        val file = trackWithPoints(0)
+        val text = file.readText()
+        file.writeText(text.substring(0, text.length - 10))
+
+        GpxWriter(file).use {
+            it.open("ignored")
+            it.append(-35.0, 149.0, null, 1_000L, null, null, null)
+        }
+
+        val document = parse(file.readText())
+        assertThat(document.getElementsByTagName("trkpt").length).isEqualTo(1)
+        assertThat(document.getElementsByTagName("name").item(0).textContent).isEqualTo("cut off")
+    }
+
+    @Test
+    fun `a file with no track in it at all starts again`() {
+        val file = folder.newFile("garbage.gpx")
+        file.writeBytes(ByteArray(300) { 0 })
+
+        GpxWriter(file).use {
+            it.open("fresh")
+            it.append(-35.0, 149.0, null, 1_000L, null, null, null)
+        }
+
+        assertThat(parse(file.readText()).getElementsByTagName("trkpt").length).isEqualTo(1)
+    }
+
+    @Test
+    fun `rename leaves no temporary file behind`() {
+        val file = trackWithPoints(2)
+
+        assertThat(GpxWriter.rename(file, "Harrison to Braddon")).isTrue()
+
+        assertThat(folder.root.list()!!.toList()).containsExactly("cut.gpx")
+        assertThat(parse(file.readText()).getElementsByTagName("trkpt").length).isEqualTo(2)
+    }
+
     @Test
     fun `speed is written as the Garmin extension consumers read`() {
         val file = folder.newFile("t.gpx")
