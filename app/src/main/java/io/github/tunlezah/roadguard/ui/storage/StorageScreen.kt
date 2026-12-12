@@ -123,12 +123,16 @@ fun StorageScreen(
  *
  * Every command that removes footage or its protection -- unprotecting a clip, deleting one,
  * "Free space now", a new loop budget (a smaller one is deleted down to at the next clean-up), and
- * emptying quarantine -- runs through [LocalUnlockGate]. The screen can only be opened after an
- * unlock, and leaving the phone to lock resets the way back to it, so with the phone unlocked this
- * changes nothing anyone can see. It is the second lock: should this screen ever be on show over
- * the lock screen, it still cannot destroy footage without the owner's PIN. Where a confirmation
- * comes first, the unlock is asked for after it, so a cancelled dialog never brings up the PIN
- * prompt for nothing.
+ * emptying quarantine -- runs through [LocalUnlockGate]. So do the other commands that change what
+ * the phone keeps: choosing where to record, choosing a map region, downloading a map and removing
+ * one. Treating every such command alike leaves no exception to remember when the screen changes.
+ * The screen can only be opened after an unlock, and leaving the phone to lock resets the way back
+ * to it, so with the phone unlocked this changes nothing anyone can see. It is the second lock:
+ * should this screen ever be on show over the lock screen, it still cannot destroy footage or
+ * change where it goes without the owner's PIN. Where a confirmation comes first, the unlock is
+ * asked for after it, so a cancelled dialog never brings up the PIN prompt for nothing. Measuring
+ * again, showing every protected clip, going back, and pausing a map download that is under way
+ * change nothing that needs protecting, so they stay open.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -226,16 +230,21 @@ internal fun StorageContent(
             }
 
             if (state.volumes.size > 1) {
-                item { VolumeSection(state.volumes, onChooseVolume) }
+                item {
+                    VolumeSection(
+                        state.volumes,
+                        onChooseVolume = { id -> unlockGate.runWhenUnlocked { onChooseVolume(id) } },
+                    )
+                }
             }
 
             item {
                 OfflineMapSection(
                     state = state,
-                    onSelectMapPackage = onSelectMapPackage,
-                    onInstall = onInstallMap,
+                    onSelectMapPackage = { pack -> unlockGate.runWhenUnlocked { onSelectMapPackage(pack) } },
+                    onInstall = { unlockGate.runWhenUnlocked(onInstallMap) },
                     onPause = onPauseMapInstall,
-                    onRemove = onRemoveMap,
+                    onRemove = { unlockGate.runWhenUnlocked(onRemoveMap) },
                 )
             }
 
