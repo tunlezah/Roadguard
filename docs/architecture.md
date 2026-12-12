@@ -50,7 +50,7 @@ The bottom layer is the important one. `ThermalPolicy`, `StorageBudget`,
 `RecordingProfileSelector`, `DeviceTierScorer`, `ImpactDetector`, `ProtectionPlanner`,
 `SegmentPlanner`, `PreviewFit`, `SpeedFilter`, `PowerPolicy` and `RecoveryPolicy` import nothing
 from `android.*`. They take value types in and return value types out. That is why the
-@@TESTS@@ JVM unit tests can exercise the whole decision surface of the app — the thermal ladder, the storage
+1,266 JVM unit tests can exercise the whole decision surface of the app — the thermal ladder, the storage
 arithmetic, the event discriminators, the recovery schedule — in a few seconds, with no device.
 
 ## 2. Why a hand-written container instead of Hilt

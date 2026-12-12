@@ -15,7 +15,7 @@
 ./gradlew :app:testDebugUnitTest
 ```
 
-**@@TESTS@@ tests. 0 failures. 0 errors. 0 skipped.** About 50 seconds of test execution on a warm
+**1,266 tests. 0 failures. 0 errors. 0 skipped.** About 50 seconds of test execution on a warm
 build.
 
 | Suite | Tests | What it holds in place |
@@ -86,7 +86,7 @@ build.
 | `GalleryViewModelTest` | 5 | **Robolectric.** Clips with and without a trip are always listed, and a growing track is redrawn at most once a minute |
 | `PmtilesReaderTest` | 19 | PMTiles tile ids per the spec, tile coordinates, the header's stated coverage (and its absence), and reading tiles through root and leaf directories and run-length entries of a hand-built archive, then decoding its `places` layer; gzip bombs, over-long packed fields and over-large directories refused before they allocate |
 | `VectorTileDecoderTest` | 5 | Length checks that cannot overflow or loop |
-| `MapDownloaderTest` | 15 | The size ceiling (half again, at least 64 MiB, never overflowing), a server that lies about or announces too much, a stream that ends short keeping its partial file for a resume, a stale oversized partial discarded, and a pinned checksum still checked |
+| `MapDownloaderTest` | 30 | The size ceiling (half again, at least 64 MiB, never overflowing), a server that lies about or announces too much, a stream that ends short keeping its partial file for a resume, a stale oversized partial discarded, and a pinned checksum still checked |
 | `MapChooserTest` | 15 | Which of several installed maps is shown: the most detailed covering the vehicle, the deeper of two overlapping state boxes, no switch for a fix that merely brushes another map's edge, an immediate switch on leaving coverage, and the whole-country map with no position |
 | `GpxWriterTest` | 17 | The track is a valid GPX document before any point and after each one, reopens for appending, is repaired when reopened after being cut off mid-write (back to its last whole point), renames both `<name>` elements atomically, and streams back thinned for the route thumbnail — counting each multi-line point once and staying in order across a long track |
 | `TripNamingTest` | 9 | Suburbs by default, cities between cities, towns alone in the country, loops, unknown ends and the time-based fallback |
@@ -102,7 +102,7 @@ build.
 | `ChimeSynthTest` | 7 | The chime as numbers: about two seconds, peaking 10 dB below full scale, starting and ending in silence, three distinct decaying dings at a moderate pitch, deterministic |
 | `ChimePlayerTest` | 11 | One sequence at a time; each output and the audio focus released when a sequence ends, is stopped, or loses focus to a call; nothing played without focus; the sound synthesised only when first needed |
 | `ReminderUiModelTest` | 17 | **Robolectric** (for `org.json`). The editor's draft, the words the screens use, well-formed GeoJSON for circles and labels -- including a name with quotes, backslashes and control characters -- and the map framing |
-| `LocationRemindersUiTest` | 27 | **Compose UI.** The places list -- names, radii, on/off, edit -- delete asking first and cancelling cleanly, the empty state, the reminder settings and the reasons reminders cannot work, the live status with *Silence*, the editor's radius presets, custom radius and validation, and the driving screen's reminder banner |
+| `LocationRemindersUiTest` | 28 | **Compose UI.** The places list -- names, radii, on/off, edit -- delete asking first and cancelling cleanly, the empty state, the reminder settings and the reasons reminders cannot work, the live status with *Silence*, the editor's radius presets, custom radius and validation, and the driving screen's reminder banner |
 | `ParkedReminderTextTest` | 2 | Locked, the driving screen's reminder banner uses the generic wording, not the place's name |
 | `PmtilesArchiveTest` | 21 | PMTiles v3 header parsing, and rejection of wrong-schema, raster, truncated, unsupported-version and too-coarse archives — each with a stated reason |
 | `MapAssetTest` | 12 | The shipped styles and map catalogue: the style/installer source-layer contract, asset-only glyphs and sprites, the layer budget, day/night structural parity, and every catalogue entry's size, zoom, URL and licence |
@@ -118,14 +118,14 @@ build.
 `PowerPolicy` and `RecoveryPolicy` import **nothing** from `android.*`. They take value types in and return value types
 out.
 
-That is the deliberate architectural choice that makes most of the @@TESTS@@ tests possible
+That is the deliberate architectural choice that makes most of the 1,266 tests possible
 without a device, and it means the questions a dashcam actually gets wrong — *when* does it delete, *when*
 does it reduce quality, *which* segments does an event protect, *is* that spike a collision — are
 all answered by code that is exhaustively exercised on every push.
 
 ## 3. Compose UI tests that run on the JVM
 
-@@COMPOSE@@ of the @@TESTS@@ are real Compose UI tests: they compose the production composables, read the
+153 of the 1,266 are real Compose UI tests: they compose the production composables, read the
 semantics tree, and perform clicks. They live in `src/test` under Robolectric rather than in
 `src/androidTest`, which is a deliberate trade:
 
@@ -279,7 +279,7 @@ In priority order. Items 1–4 are the ones that would find a real bug fastest.
    segment, no interruption, no truncated file, correct orientation in every file.
 5. **Kill the app while recording** (`adb shell am force-stop`). Restart. Expect: the in-progress
    file is either indexed as playable or quarantined with a stated verdict, never silently lost;
-   if quarantined, a rebuilt "(recovered)" copy shortly afterwards, or a stated refusal (item 67
+   if quarantined, a rebuilt copy shortly afterwards, which the player says was recovered, or a stated refusal (item 67
    in §6.13).
 6. **Pull the charger** while recording, with each of the four disconnect behaviours.
 
@@ -392,7 +392,7 @@ In priority order. Items 1–4 are the ones that would find a real bug fastest.
 45. **Let the battery run flat while recording**, unplugged, screen off. Expect recording to stop
     at 3 % with a "stopped recording" alert, the last clip playable, and every earlier clip still
     listed after the phone restarts. Then pull the battery (or hold power off) mid-clip at a
-    higher level: expect exactly one quarantined clip, rebuilt into a playable "(recovered)" copy
+    higher level: expect exactly one quarantined clip, rebuilt into a playable copy that the player says was recovered
     unless salvage states a reason to refuse, and nothing else missing.
 46. With a microSD card selected, reboot and open Roadguard within seconds of unlocking. Expect
     the recordings list intact, or "missing" entries that come back on the next start, never an

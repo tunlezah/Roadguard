@@ -224,7 +224,7 @@ Two network requests exist in the entire application:
 
 1. the **offline map download**, once; and
 2. **weather**, only if you enable it (off by default), sending your position **rounded to about
-   1.1 km** and nothing else.
+   1.1 km** and no identifier of you or the phone.
 
 Never sent, under any setting: video, audio, GPS, tracks, telemetry, diagnostics or identifiers.
 There is no upload code to disable, no account system, no analytics SDK — and **CI fails the build

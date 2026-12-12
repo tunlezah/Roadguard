@@ -90,7 +90,7 @@ Only five things end a recording that you did not stop yourself:
 | The battery is nearly flat (3 % or less, on battery or on a charger that is losing ground) | a "Roadguard stopped recording" alert naming the battery level | charge the phone, with a charger that keeps up. The last clip was closed cleanly before the phone could die mid-write |
 | The car stayed parked (Settings → Power → *Pause recording when parked*) | *Parked*, then after the watch period a silent "Recording stopped while parked" notification | nothing is wrong; tap the notification to record. See *Recording paused and the app says "Parked"* below |
 | A power-disconnect behaviour | recording stopped when you unplugged | see *Recording stopped when I unplugged* below |
-| Android killed the process, or the app crashed | a "Recording was interrupted" notification | tap it to resume, then see *Recording stops when the screen turns off* below. After a crash in the app's own code the clip being recorded was closed first; after a kill, a native crash or a power loss it is rebuilt at the next start if it can be (see *A clip is marked "(recovered)"*) |
+| Android killed the process, or the app crashed | a "Recording was interrupted" notification | tap it to resume, then see *Recording stops when the screen turns off* below. After a crash in the app's own code the clip being recorded was closed first; after a kill, a native crash or a power loss it is rebuilt at the next start if it can be (see *A clip says it was recovered*) |
 | The phone was switched off | nothing to fix | the clip in progress was closed during shutdown |
 
 Everything else — the camera taken by another app, an encoder error, a full or missing memory
@@ -175,8 +175,8 @@ purpose and closes the clip in progress cleanly, then posts a "Roadguard stopped
 naming the battery level. Every clip finished before that is on the disk and in the list. If the
 phone died before it reached 3 % -- some phones shut down with little warning, or the app had
 already been killed -- only the clip in progress is at risk: it has no index yet, so the next
-start-up moves it to quarantine, says so, and tries to rebuild a playable copy (see *A clip is
-marked "(recovered)"*). In battery-safe mode clips are at most a minute long, so that clip is
+start-up moves it to quarantine, says so, and tries to rebuild a playable copy (see *A clip says it was
+recovered*). In battery-safe mode clips are at most a minute long, so that clip is
 short.
 
 Nothing in the recorder deletes earlier clips because the battery ran down. What *can* make an
@@ -448,13 +448,13 @@ copy itself (next entry). Where it refuses, recovery is possible with `untrunc` 
 `ffmpeg`'s error-resilient demuxers on a desktop. The cause is nearly always power loss or a
 process kill mid-write.
 
-### A clip is marked "(recovered)", or was listed as missing and then played
+### A clip says it was recovered, or was listed as missing and then played
 
 That clip was cut off before it was finished — the app was killed, crashed in native code, or the
 phone lost power — and Roadguard rebuilt it at the next start. The rebuilding happens in the
 background after the recorder has been released, so for a short while the list shows the clip as
 "The file is missing. It may have been removed or quarantined." Once it is rebuilt, the same
-entry plays, its profile ends in "(recovered)", and the player says: "Recovered: this clip was
+entry plays, and the player says: "Recovered: this clip was
 cut off before it was finished, and Roadguard rebuilt it. Its timing is approximate." The frames
 are exact; their timing is rebuilt at a constant frame rate, so the clip's length can be a little
 off. The damaged original stays in quarantine.
