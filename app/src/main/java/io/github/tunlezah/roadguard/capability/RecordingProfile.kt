@@ -86,12 +86,14 @@ data class RecordingProfile(
  *
  * Auto is **not** "the highest thing the hardware admits to". It is 1080p30 on every tier,
  * because that is the balance between the two things a dashcam is for. A number plate needs
- * pixels across it before it needs bits: with a phone's main camera (roughly 70 degrees across)
- * 1080p puts about 59 px across a plate 10 m ahead, and 720p about 39 px -- around the least a
- * person can read. So 1080p reads plates to roughly 15 m and 720p to under 10 m. 4K roughly
+ * pixels across it before it needs bits. Taking a phone's main camera as roughly 65 degrees
+ * across (it varies by phone, and the app does not measure it), an Australian plate 372 mm wide
+ * and 10 m ahead is about 56 px wide at 1080p and about 37 px at 720p; around 40 px is the least
+ * a person can read. So 1080p reads plates to roughly 14 m and 720p to about 9 m. 4K roughly
  * doubles the range but costs about three times the bits and is a well-known thermal cliff on a
  * phone, so Auto never chooses it; a user who wants it can select it manually, and is warned.
- * These are engineering figures, reasoned rather than measured on this app.
+ * These are engineering figures -- arithmetic from the field of view, not measurements taken with
+ * this app. `docs/research/codecs-and-encoding.md` brackets the range of lenses.
  *
  * 1080p is still subject to the camera listing it and a **hardware** encoder confirming 1080p at
  * 30 fps; without that confirmation Auto records 720p. Battery-safe mode caps it at 720p, and
