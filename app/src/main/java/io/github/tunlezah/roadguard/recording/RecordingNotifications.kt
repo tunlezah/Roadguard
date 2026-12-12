@@ -33,10 +33,12 @@ import io.github.tunlezah.roadguard.ui.MainActivity
  *
  * ### Lock screen
  *
- * The recording notification is private, with a public version for the lock screen. The two are
- * the same, controls included (stopping and starting stay possible without unlocking), except
- * that the public one never names a reminder place: a name like "Home" on a locked phone in a
- * parked car tells a passer-by whose car it is and where they live.
+ * The recording notification is public, controls included: stopping and starting stay possible
+ * without unlocking. It therefore never names a reminder place, in any version: a name like "Home"
+ * on a locked phone in a parked car tells a passer-by whose car it is and where they live. A
+ * private notification with a redacted public version would not be enough, because Android shows
+ * the private text on the lock screen unless the user has chosen to hide sensitive content, and by
+ * default they have not. The place's name stays inside the app.
  *
  * ### Resume prompts
  *
@@ -81,8 +83,6 @@ class RecordingNotifications(
         val iconRes: Int,
         val ongoing: Boolean,
         val actions: Actions,
-        /** [text] as the lock screen may show it: without the reminder place's name. */
-        val publicText: String = text,
     )
 
     fun ensureChannels() {
@@ -126,16 +126,14 @@ class RecordingNotifications(
         build(contentFor(state, storageSummary, reminder))
 
     fun build(content: Content): android.app.Notification =
-        recordingBuilder(content, content.text)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setPublicVersion(
-                recordingBuilder(content, content.publicText)
-                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                    .build(),
-            )
+        recordingBuilder(content)
+            // Public because nothing in it is private: the text never names a place (see the
+            // class comment), and the controls are meant to work over the lock screen.
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
 
-    private fun recordingBuilder(content: Content, text: String): NotificationCompat.Builder {
+    private fun recordingBuilder(content: Content): NotificationCompat.Builder {
+        val text = content.text
         val builder = NotificationCompat.Builder(context, CHANNEL_RECORDING)
             .setSmallIcon(content.iconRes)
             .setContentTitle(content.title)
@@ -391,7 +389,10 @@ class RecordingNotifications(
 
         const val PARKED_STOP_TITLE = "Recording stopped while parked"
 
-        /** Stands in for "Parked at <place>" on the lock screen. */
+        /**
+         * Stands in for "Parked at <place>" in the notification, which the lock screen shows. The
+         * place's own name appears only inside the app, and there only while it is unlocked.
+         */
         const val PUBLIC_PLACE_PHRASE = "Parked at a reminder place"
 
         /** What the driver reads when a parked session has switched itself off. */
@@ -404,7 +405,8 @@ class RecordingNotifications(
          * in every state is unit tested.
          *
          * @param reminder the location reminder's status. While parked at a reminder place the
-         *   notification names the place and, while the chime is repeating, offers to silence it.
+         *   notification says so -- without naming the place -- and, while the chime is repeating,
+         *   offers to silence it.
          */
         fun contentFor(
             state: RecordingUiState,
@@ -421,20 +423,15 @@ class RecordingNotifications(
                 RecorderStatus.Idle -> "Roadguard is not recording"
                 RecorderStatus.Parked -> "Roadguard is parked"
             }
-            fun detail(revealPlace: Boolean) = buildList {
+            val detail = buildList {
                 // While parked nothing is being recorded, so the profile would only mislead.
                 if (parked) {
                     add("Recording paused. It resumes when the car moves")
-                    val place = when (reminder) {
-                        is ReminderStatus.Reminding -> reminder.match.location.name
-                        is ReminderStatus.Silenced -> reminder.match.location.name
-                        is ReminderStatus.Idle, null -> null
-                    }
-                    // The lock screen says that a reminder is on, never which place it is for.
-                    val where = if (revealPlace) "Parked at $place" else PUBLIC_PLACE_PHRASE
+                    // Says that a reminder is on, never which place it is for: this text is shown
+                    // on the lock screen.
                     when (reminder) {
-                        is ReminderStatus.Reminding -> add("$where: stop Roadguard if you have finished driving")
-                        is ReminderStatus.Silenced -> add("$where: reminder silenced")
+                        is ReminderStatus.Reminding -> add("$PUBLIC_PLACE_PHRASE: stop Roadguard if you have finished driving")
+                        is ReminderStatus.Silenced -> add("$PUBLIC_PLACE_PHRASE: reminder silenced")
                         is ReminderStatus.Idle, null -> Unit
                     }
                 } else {
@@ -463,11 +460,10 @@ class RecordingNotifications(
             }
             return Content(
                 title = title,
-                text = detail(revealPlace = true),
+                text = detail,
                 iconRes = icon,
                 ongoing = state.isSessionActive,
                 actions = actions,
-                publicText = detail(revealPlace = false),
             )
         }
     }

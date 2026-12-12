@@ -30,6 +30,7 @@ import io.github.tunlezah.roadguard.ui.main.MainViewModel
 import io.github.tunlezah.roadguard.ui.reminders.LocationRemindersScreen
 import io.github.tunlezah.roadguard.ui.reminders.ReminderPlaceEditorScreen
 import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
+import io.github.tunlezah.roadguard.ui.security.UnlockGate
 import io.github.tunlezah.roadguard.ui.settings.SettingsScreen
 import io.github.tunlezah.roadguard.ui.storage.StorageScreen
 
@@ -119,21 +120,33 @@ fun RoadguardApp(
                 val viewModel: MainViewModel = viewModel(factory = MainViewModel.Factory)
                 val state by viewModel.state.collectAsState()
                 val surfaceRequest by viewModel.surfaceRequest.collectAsState()
+                val gatedActions = remember(gate, viewModel, onRequestMicrophonePermission) {
+                    MainScreenGatedActions(
+                        gate = gate,
+                        requestMicrophonePermission = onRequestMicrophonePermission,
+                        setMicrophoneEnabled = viewModel::setMicrophoneEnabled,
+                        retryMapInstall = viewModel::retryMapInstall,
+                    )
+                }
+                // Over the lock screen the main screen is open by design, but only for what the
+                // owner allowed: starting, stopping and protecting a recording. The microphone and
+                // the map download change a setting or spend data, so they go through the gate
+                // (MainScreenGatedActions). The rest is left open deliberately, because it only
+                // changes what is on the screen: showing or hiding the map, cycling the preview
+                // zoom, re-centring the map, and silencing a location reminder that is chiming.
                 MainScreen(
                     state = state,
                     surfaceRequest = surfaceRequest,
                     onProtect = viewModel::protectNow,
                     onToggleMap = { viewModel.setMapVisible(it) },
-                    onToggleMicrophone = { enabled ->
-                        if (enabled) onRequestMicrophonePermission() else viewModel.setMicrophoneEnabled(false)
-                    },
+                    onToggleMicrophone = gatedActions::toggleMicrophone,
                     onOpenSettings = { open(RoadguardDestination.Settings) },
                     onOpenStorage = { open(RoadguardDestination.Storage) },
                     onOpenGallery = { open(RoadguardDestination.Gallery) },
                     onOpenDiagnostics = { open(RoadguardDestination.Diagnostics) },
                     onCyclePreviewZoom = { viewModel.setPreviewZoom(nextPreviewZoom(state.settings.previewZoom)) },
                     onRecentreMap = viewModel::recentreMap,
-                    onRetryMapInstall = viewModel::retryMapInstall,
+                    onRetryMapInstall = gatedActions::retryMapInstall,
                     onStartRecording = onStartRecording,
                     onStopRecording = onStopRecording,
                     onRequestPermissions = onRequestCorePermissions,
@@ -199,6 +212,30 @@ fun RoadguardApp(
             )
         }
     }
+}
+
+/**
+ * The main screen's actions that need an unlock over the lock screen.
+ *
+ * Turning the microphone on or off changes a setting: switched on, cabin audio is recorded and
+ * then plays from the gallery, which is open over the lock screen; switched off, someone holding
+ * the phone could quietly stop it being recorded. Retrying the map install starts a download of
+ * several hundred megabytes, possibly on mobile data. Neither is in what the owner allowed a
+ * locked phone to do, so both run only once [gate] lets them through. Kept out of the composable
+ * so the rule has a JVM test.
+ */
+internal class MainScreenGatedActions(
+    private val gate: UnlockGate,
+    private val requestMicrophonePermission: () -> Unit,
+    private val setMicrophoneEnabled: (Boolean) -> Unit,
+    private val retryMapInstall: () -> Unit,
+) {
+    /** Switching on goes through the permission request, which enables it once granted. */
+    fun toggleMicrophone(enabled: Boolean) = gate.runWhenUnlocked {
+        if (enabled) requestMicrophonePermission() else setMicrophoneEnabled(false)
+    }
+
+    fun retryMapInstall() = gate.runWhenUnlocked(retryMapInstall)
 }
 
 /**

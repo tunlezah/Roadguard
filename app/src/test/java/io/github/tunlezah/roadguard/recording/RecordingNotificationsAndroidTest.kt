@@ -19,7 +19,7 @@ import org.robolectric.annotation.Config
 /**
  * The Android side of the notifications, where a mistake would not show in the pure content
  * tests: the urgent channel really is urgent, the resume prompts carry the newest one-time token,
- * and the lock screen gets the version without the place name.
+ * and the recording notification, which the lock screen shows, never names a reminder place.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -77,7 +77,10 @@ class RecordingNotificationsAndroidTest {
     }
 
     @Test
-    fun `the recording notification is private, and its lock-screen version omits the place`() {
+    fun `the recording notification never names the place, and keeps its controls on the lock screen`() {
+        // Public, with no redacted copy: Android shows a private notification's full text on the
+        // lock screen unless the user has chosen to hide sensitive content, so the text itself
+        // must never carry the place's name.
         val home = ReminderLocation(id = 1, name = "Home", latitude = -35.28, longitude = 149.13)
         val match = ReminderMatch(home, distanceMetres = 20.0, fix = ReminderFix(-35.28, 149.13, 6f, 0L))
         val notification = notifications.build(
@@ -85,14 +88,14 @@ class RecordingNotificationsAndroidTest {
             storageSummary = null,
             reminder = ReminderStatus.Reminding(match, lastChimeAtMs = 0L),
         )
-        assertThat(notification.visibility).isEqualTo(Notification.VISIBILITY_PRIVATE)
-        assertThat(notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString()).contains("Home")
-        val public = notification.publicVersion
-        assertThat(public).isNotNull()
-        assertThat(public.extras.getCharSequence(Notification.EXTRA_TEXT).toString()).doesNotContain("Home")
-        assertThat(public.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()).doesNotContain("Home")
+        assertThat(notification.visibility).isEqualTo(Notification.VISIBILITY_PUBLIC)
+        assertThat(notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString()).doesNotContain("Home")
+        assertThat(notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()).doesNotContain("Home")
+        assertThat(notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            .contains(RecordingNotifications.PUBLIC_PLACE_PHRASE)
         // The controls stay usable from the lock screen.
-        assertThat(public.actions.map { it.title.toString() }).isEqualTo(notification.actions.map { it.title.toString() })
+        assertThat(notification.actions.map { it.title.toString() })
+            .containsExactly("Record", "Stop", RecordingNotifications.SILENCE_ACTION_LABEL).inOrder()
     }
 
     @Test

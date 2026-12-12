@@ -1,5 +1,6 @@
 package io.github.tunlezah.roadguard.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import com.google.common.truth.Truth.assertThat
+import io.github.tunlezah.roadguard.recording.RecordingNotifications
 import io.github.tunlezah.roadguard.reminder.ReminderFix
 import io.github.tunlezah.roadguard.reminder.ReminderIdleReason
 import io.github.tunlezah.roadguard.reminder.ReminderLocation
@@ -30,6 +32,8 @@ import io.github.tunlezah.roadguard.ui.reminders.LocationRemindersContent
 import io.github.tunlezah.roadguard.ui.reminders.LocationRemindersUiState
 import io.github.tunlezah.roadguard.ui.reminders.PlaceDraft
 import io.github.tunlezah.roadguard.ui.reminders.ReminderPlaceForm
+import io.github.tunlezah.roadguard.ui.security.FakeUnlockGate
+import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
 import io.github.tunlezah.roadguard.ui.theme.RoadguardTheme
 import org.junit.Rule
 import org.junit.Test
@@ -335,5 +339,22 @@ class LocationRemindersUiTest {
     fun `there is no banner once silenced`() {
         setBanner(ReminderStatus.Silenced(match))
         compose.onNodeWithText("Parked at Home", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `over the lock screen the banner does not name the place`() {
+        var silenced = 0
+        compose.setContent {
+            CompositionLocalProvider(LocalUnlockGate provides FakeUnlockGate(locked = true)) {
+                RoadguardTheme {
+                    ParkedReminderBanner(reminder = ReminderStatus.Reminding(match, 0L), onSilence = { silenced++ }, onOpen = {})
+                }
+            }
+        }
+        compose.onNodeWithText("Home", substring = true).assertDoesNotExist()
+        compose.onNodeWithText(RecordingNotifications.PUBLIC_PLACE_PHRASE, substring = true).assertIsDisplayed()
+        // Silencing the chime stays possible without an unlock.
+        compose.onNodeWithText("Silence").performClick()
+        assertThat(silenced).isEqualTo(1)
     }
 }
