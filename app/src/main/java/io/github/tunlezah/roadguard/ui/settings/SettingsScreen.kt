@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.tunlezah.roadguard.R
+import io.github.tunlezah.roadguard.settings.BitrateSetting
 import io.github.tunlezah.roadguard.settings.CameraFacing
 import io.github.tunlezah.roadguard.settings.EventSensitivity
 import io.github.tunlezah.roadguard.settings.FrameRateSetting
@@ -41,6 +42,7 @@ import io.github.tunlezah.roadguard.settings.PowerConnectedAction
 import io.github.tunlezah.roadguard.settings.PowerDisconnectedAction
 import io.github.tunlezah.roadguard.settings.PreviewZoom
 import io.github.tunlezah.roadguard.settings.QualitySetting
+import io.github.tunlezah.roadguard.settings.ScreenSaverSetting
 import io.github.tunlezah.roadguard.settings.SegmentLength
 import io.github.tunlezah.roadguard.settings.SpeedUnit
 import io.github.tunlezah.roadguard.settings.ThemeSetting
@@ -129,6 +131,11 @@ fun SettingsScreen(
                     onClick = { dialog = SettingsDialog.FrameRate },
                 )
                 state.frameRate(settings.frameRate).reason?.let { SettingsWarning(it) }
+
+                RecordingDetailRow(
+                    current = settings.bitrate,
+                    onPick = { value -> viewModel.update { it.copy(bitrate = value) } },
+                )
 
                 SettingsChoiceRow(
                     title = "Segment length",
@@ -251,6 +258,10 @@ fun SettingsScreen(
                     iconRes = R.drawable.ic_brightness_high,
                     checked = settings.keepScreenOn,
                     onCheckedChange = { on -> viewModel.update { it.copy(keepScreenOn = on) } },
+                )
+                ScreenSaverRow(
+                    current = settings.screenSaver,
+                    onPick = { value -> viewModel.update { it.copy(screenSaver = value) } },
                 )
                 SettingsSwitchRow(
                     title = "Stop drawing the preview when hidden",
@@ -874,6 +885,103 @@ fun SettingsScreen(
 
         null -> Unit
     }
+}
+
+/**
+ * "Recording detail": how many bits a second the recording gets.
+ *
+ * Each position says what it trades in one plain line rather than in megabits: the figure depends
+ * on the resolution and frame rate actually recorded, and lives with the profile selector, whose
+ * rationale under "Active profile" shows the number that was chosen.
+ */
+@Composable
+internal fun RecordingDetailRow(
+    current: BitrateSetting,
+    onPick: (BitrateSetting) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var open by remember { mutableStateOf(false) }
+    SettingsChoiceRow(
+        title = "Recording detail",
+        subtitle = "More detail means less driving fits in the loop.",
+        iconRes = R.drawable.ic_tune,
+        currentLabel = current.label,
+        onClick = { open = true },
+        modifier = modifier,
+    )
+    if (open) {
+        SettingsChoiceDialog(
+            title = "Recording detail",
+            options = BitrateSetting.entries,
+            currentValue = current,
+            labelFor = { it.label },
+            descriptionFor = ::recordingDetailTradeOff,
+            onPick = { value ->
+                onPick(value)
+                open = false
+            },
+            onDismiss = { open = false },
+        )
+    }
+}
+
+/** What each recording-detail position gives and gives up, in one line. */
+internal fun recordingDetailTradeOff(setting: BitrateSetting): String = when (setting) {
+    BitrateSetting.Economy ->
+        "Keeps the most driving. Plates close ahead stay readable; fine detail softens at speed."
+    BitrateSetting.Balanced ->
+        "Plates stay readable in moving traffic, and far more driving fits than at the highest detail."
+    BitrateSetting.DeviceDefault ->
+        "The phone's own setting: the most detail, and the least driving kept before the oldest is deleted."
+}
+
+/**
+ * "While recording, dim the screen": the screen saver.
+ *
+ * The note under it is there because heat overrides "Keep the screen bright", and a driver who
+ * chose bright should not be left wondering why the screen dimmed on a hot day.
+ */
+@Composable
+internal fun ScreenSaverRow(
+    current: ScreenSaverSetting,
+    onPick: (ScreenSaverSetting) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var open by remember { mutableStateOf(false) }
+    Column(modifier = modifier) {
+        SettingsChoiceRow(
+            title = "While recording, dim the screen",
+            subtitle = "Only while recording, after 30 seconds without a touch. A touch brings the " +
+                "screen back. The recording is not affected.",
+            iconRes = R.drawable.ic_nights_stay,
+            currentLabel = current.label,
+            onClick = { open = true },
+        )
+        SettingsNote("If the phone gets hot, Roadguard dims the screen whatever this says.")
+    }
+    if (open) {
+        SettingsChoiceDialog(
+            title = "While recording, dim the screen",
+            options = ScreenSaverSetting.entries,
+            currentValue = current,
+            labelFor = { it.label },
+            descriptionFor = ::screenSaverTradeOff,
+            onPick = { value ->
+                onPick(value)
+                open = false
+            },
+            onDismiss = { open = false },
+        )
+    }
+}
+
+/** What each screen-saver position does, in one line. */
+internal fun screenSaverTradeOff(setting: ScreenSaverSetting): String = when (setting) {
+    ScreenSaverSetting.Off -> "The screen stays as bright as the phone is set."
+    ScreenSaverSetting.Dim -> "Turns the brightness right down. Everything is still shown and still works."
+    ScreenSaverSetting.Black ->
+        "Shows only a small recording line, and stops drawing the camera view and the map. " +
+            "The tap that wakes it presses nothing else."
 }
 
 /** Which choice dialog is open. */

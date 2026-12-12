@@ -92,9 +92,12 @@ fun MainScreen(
 
     // The map obeys the thermal ladder and battery-safe mode: animation off when warm or saving
     // power, taken off screen when hot. The map is never allowed to compete with the recorder.
-    val mapBudget = remember(state.recording.thermalLevel, state.recording.batterySafe) {
+    // The screen saver can only take more away: dimmed, the map moves once per fix; behind the
+    // black screen it draws nothing.
+    val saverMode = LocalScreenSaverMode.current
+    val mapBudget = remember(state.recording.thermalLevel, state.recording.batterySafe, saverMode) {
         val plan = PowerPolicy.restrain(ThermalPolicy.planFor(state.recording.thermalLevel), state.recording.batterySafe)
-        MapWorkBudget.forRenderBudget(plan.mapRenderBudget)
+        MapWorkBudget.forRenderBudget(ScreenSaverPolicy.mapBudget(plan.mapRenderBudget, saverMode))
     }
 
     LaunchedEffect(state.recording.lastProtectionMessage) {
@@ -121,6 +124,11 @@ fun MainScreen(
                 reminder = state.reminder,
                 onSilence = onSilenceReminder,
                 onOpen = onOpenLocationReminders,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ThermalWarningBanner(
+                message = state.thermalWarning,
+                level = state.thermalLevel,
                 modifier = Modifier.fillMaxWidth(),
             )
 

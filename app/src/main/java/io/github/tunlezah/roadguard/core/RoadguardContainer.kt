@@ -18,6 +18,7 @@ import io.github.tunlezah.roadguard.map.OfflinePlaceLookup
 import io.github.tunlezah.roadguard.map.PlaceLookup
 import io.github.tunlezah.roadguard.overlay.OverlayComposer
 import io.github.tunlezah.roadguard.power.PowerMonitor
+import io.github.tunlezah.roadguard.power.PowerPolicy
 import io.github.tunlezah.roadguard.recording.RecordingController
 import io.github.tunlezah.roadguard.recording.SessionJournal
 import io.github.tunlezah.roadguard.reminder.AudioTrackChimeOutputs
@@ -43,6 +44,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -231,7 +235,19 @@ class RoadguardContainer(private val appContext: Context) {
             weatherState = weatherRepository.state,
             journal = sessionJournal,
             awaitStartupRepair = { withTimeoutOrNull(STARTUP_REPAIR_WAIT_MS) { startupRepair.await() } },
-        )
+        ).also { controller ->
+            // Heat and battery-safe mode both make a weather fetch cheaper to postpone than to do.
+            // Wired here, beside the controller that owns the plan, because weather cannot
+            // depend on the recorder: the recorder already reads weather for its overlay.
+            applicationScope.launch {
+                combine(
+                    controller.thermalPlan,
+                    controller.state.map { it.batterySafe }.distinctUntilChanged(),
+                ) { plan, batterySafe -> PowerPolicy.restrain(plan, batterySafe).weatherRefreshMinutes }
+                    .distinctUntilChanged()
+                    .collect { minutes -> weatherRepository.setRefreshInterval(minutes) }
+            }
+        }
     }
 
     val recordingController: RecordingController by recordingControllerHolder

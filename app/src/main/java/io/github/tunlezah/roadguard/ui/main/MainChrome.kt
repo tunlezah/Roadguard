@@ -222,6 +222,43 @@ fun ParkedReminderBanner(
 }
 
 /**
+ * What heat has made Roadguard give up, in words.
+ *
+ * Shown only while the thermal plan asks for the driver to be warned. It is not dismissible: it
+ * describes the state the recorder is in right now and goes away by itself when the phone cools.
+ * Plain text and no action, because there is nothing to press -- the remedy is shade and airflow.
+ */
+@Composable
+fun ThermalWarningBanner(
+    message: String?,
+    level: ThermalLevel,
+    modifier: Modifier = Modifier,
+) {
+    if (message.isNullOrBlank()) return
+    val status = LocalRoadguardStatusColors.current
+    Row(
+        modifier = modifier
+            .background(status.warning)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            painter = painterResource(thermalIconFor(level)),
+            contentDescription = null,
+            tint = status.onWarning,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = status.onWarning,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+/**
  * The controls drawn over the camera image.
  *
  * These are *screen-only* indicators. Anything burned into the video is drawn by the recorder's
