@@ -513,10 +513,18 @@ class RecordingController(
      *
      * Unlike [finalizeForShutdown] this cannot be an orderly stop. It may run on any thread --
      * including a main thread that is already dead to everything else -- while the serial
-     * dispatcher is wedged or holding [stateMutex]. So it takes no lock, never suspends, changes no
-     * controller state and never throws: it reads the active recording, tells it to stop, and waits
-     * up to [timeoutMs] for that clip's Finalize, which CameraX produces on its own threads. The
-     * file is then left for start-up reconciliation to adopt, exactly like any clip a stop closed.
+     * dispatcher is wedged or holding [stateMutex]. So it takes no lock, never suspends and never
+     * throws: it reads the active recording, tells it to stop, and waits up to [timeoutMs] for that
+     * clip's Finalize, which CameraX produces on its own threads. The file is then left for start-up
+     * reconciliation to adopt, exactly like any clip a stop closed.
+     *
+     * It changes exactly one piece of controller state, first: the session token, which is an
+     * atomic and safe to bump from any thread. Without that, the Finalize this stop produces looks
+     * like a clip that ended by itself, and [onFinalize] would start the next clip in a process that
+     * is about to die. With the token retired, [onFinalize] still does the clip's bookkeeping --
+     * indexing it and releasing its file claim -- and only skips starting a successor; and the
+     * `finalized` signal this waits on is completed by the record-event callback before any session
+     * check, so the wait below is released just as before.
      *
      * A segment caught in the instant between one clip closing and the next being stored has no
      * recording to stop here; that clip, like one cut off by a native crash or a kill, is left to
@@ -525,6 +533,7 @@ class RecordingController(
      * @return true when a recording was stopped and its Finalize arrived in time.
      */
     fun finalizeForCrash(timeoutMs: Long): Boolean = try {
+        session.incrementAndGet()
         val handle = activeSegment
         val recording = activeRecording
         if (recording == null) {
@@ -974,6 +983,10 @@ class RecordingController(
             return SegmentPreparation.Failed(RecordingFailure.StartRejected)
         }
         val settings = lastSettings
+        // Taken while the clip before is still recording: a rollover prepares this one before it
+        // stops that one. So this start can be a little earlier than the previous clip's end. That
+        // is harmless -- the gallery and trips order clips by start, and overlap queries tolerate
+        // it -- but it is not a bug when two clips' times overlap by a moment.
         val startedAt = System.currentTimeMillis()
         val index = ++sequence
         val file = try {

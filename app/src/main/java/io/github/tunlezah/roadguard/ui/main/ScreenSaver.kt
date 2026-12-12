@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -71,14 +72,21 @@ object ScreenSaverPolicy {
      * @param recording frames are being written. Nothing happens otherwise: a driver looking at
      *   a stopped, reconnecting or parked recorder needs to see why.
      * @param idleForMs how long since the screen was last touched.
+     * @param windowFocused the activity's window has input focus. A dialog has a window of its
+     *   own, and touches inside it never reach the activity, so they cannot reset the idle timer: a
+     *   driver working in a delete confirmation or a settings choice for thirty seconds would have
+     *   the screen dimmed, or blacked out, under them. So while the activity's window does not have
+     *   focus the screen stays awake. A window that never gets focus back leaves the screen bright,
+     *   which costs power but never hides anything from the driver.
      */
     fun mode(
         setting: ScreenSaverSetting,
         thermalDim: Boolean,
         recording: Boolean,
         idleForMs: Long,
+        windowFocused: Boolean = true,
     ): ScreenSaverMode {
-        if (!recording) return ScreenSaverMode.Awake
+        if (!recording || !windowFocused) return ScreenSaverMode.Awake
         val target = target(setting, thermalDim)
         return if (idleForMs >= IDLE_TIMEOUT_MS) target else ScreenSaverMode.Awake
     }
@@ -92,8 +100,9 @@ object ScreenSaverPolicy {
         thermalDim: Boolean,
         recording: Boolean,
         idleForMs: Long,
+        windowFocused: Boolean = true,
     ): Long? {
-        if (!recording || target(setting, thermalDim) == ScreenSaverMode.Awake) return null
+        if (!recording || !windowFocused || target(setting, thermalDim) == ScreenSaverMode.Awake) return null
         return if (idleForMs >= IDLE_TIMEOUT_MS) null else IDLE_TIMEOUT_MS - idleForMs.coerceAtLeast(0)
     }
 
@@ -147,6 +156,27 @@ object ScreenSaverPolicy {
         return "● REC $clock · tap to show"
     }
 
+    /**
+     * Where the black overlay's line sits: one of [OVERLAY_POSITIONS], moving on each recorded
+     * minute. The same few pixels lit for hours on a dark screen are what can leave a ghost on an
+     * OLED panel, so the line does not stay in one place. It moves only when its text changes
+     * anyway, so it costs no extra redraws.
+     */
+    fun overlayPosition(recordedMs: Long): Alignment {
+        val minute = recordedMs.coerceAtLeast(0) / 60_000L
+        return OVERLAY_POSITIONS[(minute % OVERLAY_POSITIONS.size).toInt()]
+    }
+
+    /** The places the black overlay's line moves between, spread over the screen. */
+    val OVERLAY_POSITIONS: List<Alignment> = listOf(
+        Alignment.BottomCenter,
+        Alignment.TopStart,
+        Alignment.CenterEnd,
+        Alignment.BottomStart,
+        Alignment.TopEnd,
+        Alignment.Center,
+    )
+
     private fun target(setting: ScreenSaverSetting, thermalDim: Boolean): ScreenSaverMode = when (setting) {
         ScreenSaverSetting.Black -> ScreenSaverMode.Black
         ScreenSaverSetting.Dim -> ScreenSaverMode.Dim
@@ -194,7 +224,8 @@ val LocalScreenSaverMode = compositionLocalOf { ScreenSaverMode.Awake }
  * One line stays visible -- the recording light and how long it has been recording -- because a
  * black phone on a dashboard otherwise looks exactly like a phone that has crashed. The line is
  * plain text, not the pulsing dot from the main screen: an animation would redraw the window every
- * frame, which is the cost this overlay exists to avoid.
+ * frame, which is the cost this overlay exists to avoid. It changes place once a minute
+ * ([ScreenSaverPolicy.overlayPosition]) rather than staying lit in one spot for hours.
  */
 @Composable
 fun ScreenSaverOverlay(
@@ -209,7 +240,8 @@ fun ScreenSaverOverlay(
             value = System.currentTimeMillis()
         }
     }
-    val line = ScreenSaverPolicy.overlayLine(ScreenSaverPolicy.recordedMs(recording, now))
+    val recordedMs = ScreenSaverPolicy.recordedMs(recording, now)
+    val line = ScreenSaverPolicy.overlayLine(recordedMs)
     Box(
         modifier = modifier
             .background(Color.Black)
@@ -225,7 +257,11 @@ fun ScreenSaverOverlay(
             text = line,
             style = MaterialTheme.typography.labelMedium,
             color = OverlayTextColour,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp),
+            // Inside the system bars and any cutout, wherever the line has moved to.
+            modifier = Modifier
+                .align(ScreenSaverPolicy.overlayPosition(recordedMs))
+                .safeDrawingPadding()
+                .padding(24.dp),
         )
     }
 }

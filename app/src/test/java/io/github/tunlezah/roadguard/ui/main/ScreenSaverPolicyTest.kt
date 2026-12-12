@@ -86,6 +86,37 @@ class ScreenSaverPolicyTest {
             .isNull()
     }
 
+    @Test
+    fun `a window without focus, behind a dialog, stays awake whatever the setting`() {
+        for (setting in ScreenSaverSetting.entries) {
+            for (thermalDim in listOf(false, true)) {
+                assertWithMessage("$setting, thermalDim=$thermalDim")
+                    .that(
+                        ScreenSaverPolicy.mode(
+                            setting,
+                            thermalDim,
+                            recording = true,
+                            idleForMs = 3_600_000,
+                            windowFocused = false,
+                        ),
+                    )
+                    .isEqualTo(ScreenSaverMode.Awake)
+                assertWithMessage("no timer while unfocused: $setting, thermalDim=$thermalDim")
+                    .that(
+                        ScreenSaverPolicy.msUntilChange(setting, thermalDim, recording = true, idleForMs = 0, windowFocused = false),
+                    )
+                    .isNull()
+            }
+        }
+        // Focus back: the usual rule again.
+        assertThat(
+            ScreenSaverPolicy.mode(ScreenSaverSetting.Black, false, recording = true, idleForMs = idle, windowFocused = true),
+        ).isEqualTo(ScreenSaverMode.Black)
+        assertThat(
+            ScreenSaverPolicy.msUntilChange(ScreenSaverSetting.Dim, false, recording = true, idleForMs = 0, windowFocused = true),
+        ).isEqualTo(idle)
+    }
+
     // ── timer ────────────────────────────────────────────────────────────────────────
 
     @Test
@@ -159,6 +190,26 @@ class ScreenSaverPolicyTest {
         assertThat(ScreenSaverPolicy.overlayLine(59_999)).contains("REC 00:00")
         assertThat(ScreenSaverPolicy.overlayLine((2 * 60 + 5) * 60_000L)).contains("REC 02:05")
         assertThat(ScreenSaverPolicy.overlayLine(-1)).contains("REC 00:00")
+    }
+
+    @Test
+    fun `the overlay line moves on each recorded minute and holds within one`() {
+        val positions = ScreenSaverPolicy.OVERLAY_POSITIONS
+        assertThat(positions.toSet()).hasSize(positions.size)
+        assertThat(ScreenSaverPolicy.overlayPosition(0)).isEqualTo(positions[0])
+        assertThat(ScreenSaverPolicy.overlayPosition(59_999)).isEqualTo(positions[0])
+        assertThat(ScreenSaverPolicy.overlayPosition(-1)).isEqualTo(positions[0])
+        for (minute in 0L until positions.size * 3L) {
+            val here = ScreenSaverPolicy.overlayPosition(minute * 60_000L)
+            val next = ScreenSaverPolicy.overlayPosition((minute + 1) * 60_000L)
+            assertWithMessage("minute $minute").that(next).isNotEqualTo(here)
+        }
+        // Every position is used, and the cycle repeats.
+        assertThat((0 until positions.size).map { ScreenSaverPolicy.overlayPosition(it * 60_000L) })
+            .containsExactlyElementsIn(positions)
+        assertThat(ScreenSaverPolicy.overlayPosition(positions.size * 60_000L)).isEqualTo(positions[0])
+        // Hours in, it still has somewhere valid to be.
+        assertThat(positions).contains(ScreenSaverPolicy.overlayPosition(1_000L * 60 * 60_000L + 7))
     }
 
     // ── the waking touch ────────────────────────────────────────────────────────────────

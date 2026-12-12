@@ -21,7 +21,8 @@ import kotlinx.coroutines.flow.asStateFlow
  * events that map to "the ignition came on" and "the ignition went off" in a vehicle.
  *
  * Each battery reading also carries the level's direction ([PowerState.isLevelFalling]), because a
- * phone can report "charging" on a car USB port that cannot keep up with recording.
+ * phone can report "charging" on a car USB port that cannot keep up with recording. The trend
+ * starts again whenever the charging flag or the plug type changes ([BatteryTrend]).
  */
 class PowerMonitor(private val context: Context) {
 
@@ -84,8 +85,10 @@ class PowerMonitor(private val context: Context) {
         registered = false
     }
 
-    private fun withTrend(reading: PowerState): PowerState =
-        reading.copy(isLevelFalling = trend.update(reading.batteryPercent, reading.isCharging))
+    private fun withTrend(reading: PowerState): PowerState {
+        val falling = trend.update(reading.batteryPercent, reading.isCharging, reading.plugType)
+        return reading.copy(isLevelFalling = falling, fallingLowPercent = trend.lowestSinceFalling)
+    }
 
     fun consumeTransition() {
         _transitions.value = null

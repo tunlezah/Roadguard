@@ -3,31 +3,40 @@ package io.github.tunlezah.roadguard.recording
 import android.app.ActivityManager
 import android.content.Context
 import io.github.tunlezah.roadguard.core.RoadguardContainer
+import io.github.tunlezah.roadguard.power.PlugType
+import io.github.tunlezah.roadguard.settings.PowerConnectedAction
 import io.github.tunlezah.roadguard.settings.Settings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
- * Offers to start recording when vehicle power arrives while Roadguard is in the background.
+ * Posts the one-tap "Power connected - tap to start recording" prompt when vehicle power arrives.
  *
- * "Start when power is connected" is acted on by the activity, because a camera foreground
- * service may only be promoted from a visible app -- so the setting used to do nothing at all when
- * the phone was plugged in with Roadguard behind another app, or with the screen off. Android does
- * not let a camera service start from there, so this cannot start recording either. What it can
- * do is post the one-tap resume prompt ("Power connected - tap to start recording"): the tap opens
- * the app, and a visible app may start the camera.
+ * Two of the three "When power is connected" choices use it:
+ *
+ *  * **Start recording.** Acted on by the activity, because a camera foreground service may only
+ *    be promoted from a visible app -- so the setting used to do nothing at all when the phone was
+ *    plugged in with Roadguard behind another app, or with the screen off. Android does not let a
+ *    camera service start from there, so this cannot start recording either. What it can do is
+ *    post the prompt: the tap opens the app, and a visible app may start the camera. Only while
+ *    the app is *not* in the foreground; in the foreground the activity starts recording itself.
+ *  * **Ask me.** The prompt *is* the question, so it is posted whether or not the app is in the
+ *    foreground, and the tap is the answer. Nothing starts without it.
+ *
+ * "Do nothing" posts nothing. Every case also needs setup done, no explicit Stop in force and no
+ * session already running ([shouldPrompt]).
  *
  * Only a *rising* edge counts, as in the activity: a process that starts up already on power has
- * not seen power arrive. The same [AutoStartPolicy] rule decides -- setup done, the setting on, no
- * explicit Stop in force, no session already running -- plus one rule of its own: the app is not
- * in the foreground, where the activity is already starting recording itself. When power goes
- * away again the prompt is withdrawn, because it would now be offering to start on a phone that is
- * no longer on power.
+ * not seen power arrive, and a reading whose plug type is still unknown (no battery broadcast yet)
+ * is no evidence either way, so it neither raises nor lowers the edge. When power goes away again
+ * the prompt is withdrawn, because it would now be offering to start on a phone that is no longer
+ * on power.
  *
  * It lives for the process, like the power monitor it watches; it holds nothing but a collector on
  * an existing state flow, so it costs nothing between drives. It can only act while the process is
@@ -35,7 +44,8 @@ import kotlinx.coroutines.launch
  */
 class PowerStartPrompter(
     private val scope: CoroutineScope,
-    private val onExternalPower: Flow<Boolean>,
+    /** On external power, or null while that is unknown; nulls are ignored. */
+    private val onExternalPower: Flow<Boolean?>,
     private val loadSettings: suspend () -> Settings,
     private val userStopped: () -> Boolean,
     private val sessionActive: () -> Boolean,
@@ -51,7 +61,7 @@ class PowerStartPrompter(
         if (job != null) return
         job = scope.launch {
             var wasOnPower: Boolean? = null
-            onExternalPower.distinctUntilChanged().collect { onPower ->
+            onExternalPower.filterNotNull().distinctUntilChanged().collect { onPower ->
                 val previous = wasOnPower
                 wasOnPower = onPower
                 when {
@@ -77,19 +87,28 @@ class PowerStartPrompter(
     }
 
     companion object {
-        /** Whether a rising power edge should post the prompt. */
+        /**
+         * Whether a rising power edge should post the prompt.
+         *
+         * [PowerConnectedAction.StartRecording] prompts only in the background, where the activity
+         * cannot start recording itself; [PowerConnectedAction.Prompt] ("Ask me") prompts in the
+         * foreground too, because asking is what the driver chose; [PowerConnectedAction.DoNothing]
+         * never prompts. All of them stand down before setup is done, under an explicit Stop, and
+         * while a session is already running.
+         */
         fun shouldPrompt(
             appInForeground: Boolean,
             settings: Settings,
             userStopped: Boolean,
             sessionActive: Boolean,
-        ): Boolean = !appInForeground &&
-            AutoStartPolicy.shouldStartOnPowerConnected(
-                setupComplete = settings.setupComplete,
-                action = settings.onPowerConnected,
-                userStopped = userStopped,
-                sessionActive = sessionActive,
-            )
+        ): Boolean {
+            if (!settings.setupComplete || userStopped || sessionActive) return false
+            return when (settings.onPowerConnected) {
+                PowerConnectedAction.StartRecording -> !appInForeground
+                PowerConnectedAction.Prompt -> true
+                PowerConnectedAction.DoNothing -> false
+            }
+        }
 
         /**
          * Whether one of this process's activities is in the foreground. Asked of the platform
@@ -110,10 +129,17 @@ class PowerStartPrompter(
             }
             return PowerStartPrompter(
                 scope = container.applicationScope,
-                onExternalPower = container.powerMonitor.state.map { it.isOnExternalPower },
+                // Unknown is "no battery broadcast yet", not "on battery": as in the activity, it is
+                // no evidence, so the first real reading is not mistaken for power arriving.
+                onExternalPower = container.powerMonitor.state.map {
+                    if (it.plugType == PlugType.Unknown) null else it.isOnExternalPower
+                },
                 loadSettings = { container.settingsRepository.settings.first() },
                 userStopped = { container.sessionJournal.wasUserStopped() },
-                sessionActive = { container.recordingController.state.value.isSessionActive },
+                // Only a controller that already exists can have a session running. Asking the
+                // container for recordingController would build the whole recorder from a
+                // background power callback just to learn that it is idle.
+                sessionActive = { container.existingRecordingController?.state?.value?.isSessionActive == true },
                 appInForeground = ::isProcessInForeground,
                 prompt = { notifications.notifyPowerPrompt() },
                 withdraw = { notifications.cancelAlert(RecordingNotifications.NOTIFICATION_POWER_PROMPT) },

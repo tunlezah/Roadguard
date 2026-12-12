@@ -52,10 +52,16 @@ object PowerPolicy {
      * Charging alone does not make a phone safe. On a charger too weak to keep up with recording
      * the phone still reports charging while its level goes down, and it dies mid-clip just the
      * same. So while charging, both actions apply only when the level is falling
-     * ([PowerState.isLevelFalling]); a rising level, or one that has not moved since the charger
-     * was connected, never stops a recording. That keeps the case that matters most working: a
-     * phone that was nearly flat and has just been plugged in records, because its level is
-     * about to rise.
+     * ([PowerState.isLevelFalling]); a level that has not fallen since the charger was connected
+     * never stops a recording. That keeps the case that matters most working: a phone that was
+     * nearly flat and has just been plugged in records, because its level is about to rise.
+     *
+     * "Falling" holds until the level has climbed back [BatteryTrend.RECOVERY_PERCENT] above its
+     * lowest point, so a charger that saw-tooths by one percent does not switch battery-safe mode
+     * off and on with every tooth. In a running session that never adds a hard stop: the stop
+     * fires on the fall that reaches [HARD_STOP_BATTERY_PERCENT], which counts as falling with or
+     * without the hysteresis. It only matters before a session starts, where a phone on a charger
+     * that has just dropped it to 2 % and then given back 1 % is still treated as losing ground.
      */
     fun evaluateBattery(state: PowerState, settings: Settings): PowerAction {
         val percent = state.batteryPercent ?: return PowerAction.None
@@ -76,7 +82,10 @@ object PowerPolicy {
      *    Roadguard follows.
      *  * **Charging, but losing ground** -- at or below the battery-safe threshold with the level
      *    falling -- switches it on. The charger is not keeping up, so the phone is running out
-     *    exactly as it would on battery.
+     *    exactly as it would on battery. The threshold is judged against the lowest level since
+     *    the fall began ([PowerState.fallingLowPercent]), so it stays on until the level has
+     *    recovered [BatteryTrend.RECOVERY_PERCENT] above that lowest point, not on the first
+     *    one-percent rise -- including a saw-tooth that straddles the threshold itself.
      *  * **Charging** otherwise switches it off. A phone that is gaining charge, or holding
      *    steady, is not running out, and battery-safe mode costs recording quality.
      *  * **Unplugged, with "Switch to a battery-safe profile" chosen** for power disconnection
@@ -89,7 +98,9 @@ object PowerPolicy {
         val atOrBelowThreshold = state.batteryPercent?.let { it <= settings.batterySafeThresholdPercent } ?: false
         return when {
             state.isPowerSaveMode -> true
-            state.isCharging -> state.isLevelFalling && atOrBelowThreshold
+            state.isCharging -> state.isLevelFalling &&
+                (state.fallingLowPercent ?: state.batteryPercent)
+                    ?.let { it <= settings.batterySafeThresholdPercent } == true
             settings.onPowerDisconnected == PowerDisconnectedAction.BatterySafeProfile &&
                 state.plugType == PlugType.None -> true
 

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings as AndroidSettings
 import android.view.MotionEvent
@@ -87,9 +88,12 @@ class MainActivity : ComponentActivity() {
     private val unlockGate by lazy { KeyguardUnlockGate(this) }
 
     /**
-     * Set once auto-start has been evaluated for this visit to the app, and cleared in [onStop],
-     * so each return to the foreground is considered exactly once. The manifest declares
-     * configChanges for rotation, so a rotation is not a return and does not re-trigger a start.
+     * Set once auto-start has been evaluated for this visit to the app, and cleared in [onStop]
+     * only when the driver actually left it -- another app or the home screen covered Roadguard,
+     * with the screen still on ([AutoStartPolicy.rearmsWhenStopped]). A screen that sleeps and
+     * wakes with Roadguard still on top, over the lock screen, is a stop and a resume but not a
+     * return, and does not re-trigger a start. Nor does a rotation: the manifest declares
+     * configChanges for it. A new activity instance starts unset, so a cold open always counts.
      */
     private var autoStartConsidered = false
 
@@ -105,6 +109,13 @@ class MainActivity : ComponentActivity() {
 
     /** When the driver last touched the screen, on the elapsed-realtime clock. */
     private val lastInteractionAtMs = MutableStateFlow(SystemClock.elapsedRealtime())
+
+    /**
+     * Whether the activity's window has input focus; false while a dialog, the notification shade
+     * or another window has it. False until the first report, so a window that never gains focus
+     * leaves the screen saver off -- bright, which is the safe direction.
+     */
+    private val windowFocused = MutableStateFlow(false)
 
     /** What the screen saver is doing now; read by the touch filter and the composition. */
     private val screenSaverMode = MutableStateFlow(ScreenSaverMode.Awake)
@@ -228,8 +239,27 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // The next return to the app is a new chance to auto-start; see [AutoStartPolicy].
-        autoStartConsidered = false
+        // The next return to the app is a new chance to auto-start -- but only if the driver left
+        // it. A screen going to sleep with Roadguard on top is no longer interactive by now, and
+        // re-arming then would start a new recording on every screen wake. An unknown answer keeps
+        // the earlier behaviour of re-arming. See [AutoStartPolicy.rearmsWhenStopped].
+        val interactive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        if (AutoStartPolicy.rearmsWhenStopped(screenInteractive = interactive)) {
+            autoStartConsidered = false
+        }
+    }
+
+    /**
+     * A dialog, the notification shade or another window took focus, or gave it back. Touches in
+     * a dialog never reach [onUserInteraction], so the screen saver stays awake while the window
+     * lacks focus ([ScreenSaverPolicy.mode]); and the change itself counts as an interaction, so
+     * the idle timer starts again from the moment the dialog closes rather than from the last touch
+     * before it opened.
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        noteInteraction()
+        windowFocused.value = hasFocus
     }
 
     /** Any touch or key press, before it is dispatched: the driver is using the screen. */
@@ -276,21 +306,29 @@ class MainActivity : ComponentActivity() {
                         container.recordingController.thermalPlan.map { it.dimDisplay },
                         container.recordingController.state.map { it.isRecording },
                         lastInteractionAtMs,
-                    ) { setting, thermalDim, recording, touchedAt ->
-                        SaverInputs(setting, thermalDim, recording, touchedAt)
+                        windowFocused,
+                    ) { setting, thermalDim, recording, touchedAt, focused ->
+                        SaverInputs(setting, thermalDim, recording, touchedAt, focused)
                     }
                         .distinctUntilChanged()
                         .collectLatest { inputs ->
                             while (true) {
                                 val idleFor = SystemClock.elapsedRealtime() - inputs.touchedAtMs
                                 applyScreenSaver(
-                                    ScreenSaverPolicy.mode(inputs.setting, inputs.thermalDim, inputs.recording, idleFor),
+                                    ScreenSaverPolicy.mode(
+                                        inputs.setting,
+                                        inputs.thermalDim,
+                                        inputs.recording,
+                                        idleFor,
+                                        windowFocused = inputs.windowFocused,
+                                    ),
                                 )
                                 val wait = ScreenSaverPolicy.msUntilChange(
                                     inputs.setting,
                                     inputs.thermalDim,
                                     inputs.recording,
                                     idleFor,
+                                    windowFocused = inputs.windowFocused,
                                 ) ?: break
                                 delay(wait)
                             }
@@ -314,6 +352,7 @@ class MainActivity : ComponentActivity() {
         val thermalDim: Boolean,
         val recording: Boolean,
         val touchedAtMs: Long,
+        val windowFocused: Boolean,
     )
 
     private fun applyScreenSaver(mode: ScreenSaverMode) {
@@ -426,6 +465,14 @@ class MainActivity : ComponentActivity() {
      * activity routinely outlives (see [AutoStartPolicy]) -- when setup is done and the camera
      * permission is held; the controller applies the configured start-up delay and ignores the
      * request if a recording is already running or being torn down.
+     *
+     * A return counts when this activity instance is new (a cold open, or one recreated after the
+     * process died), or when it was last stopped with the screen still on: the driver went to
+     * another app or the home screen and has come back. Waking the screen with Roadguard still on
+     * top does not count, so a stop made by the power policy or the end of the parked watch is not
+     * undone by the next notification that lights the screen ([AutoStartPolicy.rearmsWhenStopped]).
+     * Power connected while the screen was off is a separate trigger, handled by
+     * [maybeStartOnPowerConnectedWhileAway], and a resume-notification tap always counts.
      */
     private fun maybeAutoStartRecording() {
         // A tap on Roadguard's own "resume recording" notification is an explicit request to

@@ -163,6 +163,24 @@ class PowerPolicyTest {
     }
 
     @Test
+    fun `on a losing charger the threshold is judged against the lowest level since the fall began`() {
+        val settings = Settings(batterySafeThresholdPercent = 15)
+        // Fell to 15, gave one percent back: still losing ground, still battery-safe.
+        val backUpOne = power(16, charging = true, falling = true).copy(fallingLowPercent = 15)
+        assertThat(PowerPolicy.batterySafe(backUpOne, settings)).isTrue()
+        // Never reached the threshold: off, as before.
+        val aboveAll = power(17, charging = true, falling = true).copy(fallingLowPercent = 16)
+        assertThat(PowerPolicy.batterySafe(aboveAll, settings)).isFalse()
+        // Not falling: the lowest point is irrelevant and the charger is keeping up.
+        val recovered = power(16, charging = true, falling = false)
+        assertThat(PowerPolicy.batterySafe(recovered, settings)).isFalse()
+        // The hard stop is still judged on the level itself.
+        val floor = PowerPolicy.HARD_STOP_BATTERY_PERCENT
+        val aboveFloor = power(floor + 1, charging = true, falling = true).copy(fallingLowPercent = floor)
+        assertThat(PowerPolicy.evaluateBattery(aboveFloor, settings)).isEqualTo(PowerAction.BatterySafeProfile)
+    }
+
+    @Test
     fun `unplugging turns battery-safe mode on only when the user chose that`() {
         val chosen = Settings(onPowerDisconnected = PowerDisconnectedAction.BatterySafeProfile)
         assertThat(PowerPolicy.batterySafe(power(90), chosen)).isTrue()

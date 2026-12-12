@@ -46,13 +46,38 @@ object ServiceStandDown {
  * ### Every return to the app counts, not just the first launch
  *
  * A dashcam's activity routinely outlives a drive: the phone sleeps in the cradle, the parked watch
- * ends the session, and the next morning the driver unlocks straight back into the same activity.
- * Auto-start that fired once per activity instance did nothing then, and a driver who trusted it
- * drove off unrecorded. So each return to the foreground is considered once, and power that
- * arrived while the app was in the background counts as a connection when the app comes back.
- * Neither can stack a second session: the recorder ignores a start while one is running.
+ * ends the session, and the next morning the driver comes back to the same activity. Auto-start
+ * that fired once per activity instance did nothing for a driver who had switched to another app
+ * in between, and one who trusted it drove off unrecorded. So each return to the foreground is
+ * considered once, and power that arrived while the app was in the background, or while the screen
+ * was off, counts as a connection when the app is next on screen. Neither can stack a second
+ * session: the recorder ignores a start while one is running.
+ *
+ * A screen that went to sleep and woke again with Roadguard still on top is not a return, though:
+ * unlocking straight back into Roadguard does not start recording by the open-app rule. Power
+ * connected in the meantime still does, when the power setting says to start recording
+ * ([rearmsWhenStopped]).
  */
 object AutoStartPolicy {
+
+    /**
+     * Whether the activity being stopped makes the next resume a fresh chance to auto-start.
+     *
+     * The activity shows over the lock screen, so every screen off and on is a stop and a resume
+     * with Roadguard never having left the top. If that counted as a return, then after a stop
+     * Roadguard made by policy -- "stop when power disconnects", or the end of the parked watch,
+     * neither of which sets the Stop latch -- every screen wake would start a new recording on
+     * battery. A notification lighting the screen is enough for that, and it defeats the driver's
+     * own power setting.
+     *
+     * So only a stop with the screen still on re-arms: by the time the activity is stopped for a
+     * screen that is going to sleep, the screen is no longer interactive, whereas another app or
+     * the home screen covering Roadguard leaves it interactive. Power that arrives while the screen
+     * is off is a separate trigger and is still acted on when the screen wakes.
+     *
+     * @param screenInteractive `PowerManager.isInteractive` as the activity is stopped.
+     */
+    fun rearmsWhenStopped(screenInteractive: Boolean): Boolean = screenInteractive
 
     /** Whether bringing the app to the foreground should start recording. */
     fun shouldAutoStartOnOpen(
@@ -61,7 +86,11 @@ object AutoStartPolicy {
         userStopped: Boolean,
     ): Boolean = setupComplete && autoStartEnabled && !userStopped
 
-    /** Whether vehicle power being connected should start recording. */
+    /**
+     * Whether vehicle power being connected should start recording, by the activity while it is
+     * on screen. Only for [PowerConnectedAction.StartRecording]; "Ask me" is answered by
+     * [PowerStartPrompter] with a notification instead.
+     */
     fun shouldStartOnPowerConnected(
         setupComplete: Boolean,
         action: PowerConnectedAction,

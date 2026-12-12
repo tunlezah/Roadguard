@@ -127,6 +127,24 @@ class RecordingControllerStopTest {
         assertThat(currentTime).isEqualTo(0L)
     }
 
+    @Test
+    fun `the crash finaliser retires the session, so a start already requested never runs`() = runTest {
+        // With nothing recording there is no clip to close, but the session token is still bumped
+        // first. That is what keeps the Finalize a crash stop produces from looking like a clip that
+        // ended by itself and starting the next one; here it shows as the pending start abandoning.
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val controller = newController(scope = this, dispatcher = StandardTestDispatcher(testScheduler))
+
+        controller.start()
+        assertThat(controller.finalizeForCrash(timeoutMs = 1_000)).isFalse()
+        advanceUntilIdle()
+
+        // Had the start run, it would have failed for want of the recording service and said so.
+        assertThat(controller.state.value.status).isEqualTo(RecorderStatus.Idle)
+        assertThat(controller.state.value.lastErrorMessage).isNull()
+        assertThat(currentTime).isEqualTo(0L)
+    }
+
     private fun newController(
         scope: kotlinx.coroutines.CoroutineScope,
         dispatcher: kotlinx.coroutines.CoroutineDispatcher,

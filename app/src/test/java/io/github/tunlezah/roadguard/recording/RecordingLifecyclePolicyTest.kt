@@ -240,4 +240,13 @@ class RecordingLifecyclePolicyTest {
             AutoStartPolicy.shouldAutoStartOnOpen(setupComplete = true, autoStartEnabled = true, userStopped = true),
         ).isFalse()
     }
+
+    @Test
+    fun `only a stop with the screen still on re-arms auto-start`() {
+        // Another app or the home screen covered Roadguard: the driver left, and coming back counts.
+        assertThat(AutoStartPolicy.rearmsWhenStopped(screenInteractive = true)).isTrue()
+        // The screen went to sleep with Roadguard on top, over the lock screen: waking it is not a
+        // return, so a stop the power policy made is not undone by the next screen wake.
+        assertThat(AutoStartPolicy.rearmsWhenStopped(screenInteractive = false)).isFalse()
+    }
 }

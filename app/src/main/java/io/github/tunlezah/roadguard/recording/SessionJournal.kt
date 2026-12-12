@@ -72,10 +72,16 @@ open class SessionJournal(context: Context) {
      * to override an explicit Stop. The token is random, known only to this app's own storage and
      * to the notification Roadguard itself posted, and good for one use. Issuing a new one
      * replaces the last, so only the newest notification works.
+     *
+     * Written synchronously, unlike the rest of this journal. The "tap to resume" notification is
+     * posted exactly when the process may be about to die, and an ordinary asynchronous write can
+     * be lost with it; the notification would then carry a token that matches nothing, and the
+     * driver's tap would count as an ordinary open. One small file write, a few times a drive at
+     * most, is worth blocking for.
      */
     open fun issueResumeToken(): String {
         val token = java.util.UUID.randomUUID().toString()
-        preferences.edit { putString(KEY_RESUME_TOKEN, token) }
+        preferences.edit(commit = true) { putString(KEY_RESUME_TOKEN, token) }
         return token
     }
 
@@ -91,7 +97,9 @@ open class SessionJournal(context: Context) {
             token.toByteArray(Charsets.UTF_8),
             expected.toByteArray(Charsets.UTF_8),
         )
-        if (matches) preferences.edit { remove(KEY_RESUME_TOKEN) }
+        // Synchronous for the same reason as the issue: a spent token must stay spent even if the
+        // process dies straight after, or the replayed intent could start the camera again.
+        if (matches) preferences.edit(commit = true) { remove(KEY_RESUME_TOKEN) }
         return matches
     }
 
