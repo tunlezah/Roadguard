@@ -27,7 +27,7 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
 
 > ### Status: complete, building, and in use on real phones
 >
-> The application is fully implemented, 919 automated tests pass, Android Lint is clean and both
+> The application is fully implemented, 1,266 automated tests pass, Android Lint is clean and both
 > APKs build and verify. The owner has installed it on real phones and driven with it, many
 > times. What does not exist is a written record of it: there are no
 > screenshots in this repository, no recorded benchmarks and no recorded thermal validation, and
@@ -249,7 +249,7 @@ Needs JDK 21 and the Android SDK (platform 37, build tools 37.0.0). Gradle comes
 pinned by version **and SHA-256**.
 
 ```bash
-./gradlew :app:testDebugUnitTest   # 919 tests
+./gradlew :app:testDebugUnitTest   # 1,266 tests
 ./gradlew :app:lintDebug
 ./gradlew :app:assembleRelease
 ```
@@ -285,7 +285,7 @@ can actually sideload. See [`docs/build.md`](docs/build.md).
 
 | | |
 | --- | --- |
-| Automated tests | **919 pass, 0 fail** — including 112 Compose UI tests that run on the JVM |
+| Automated tests | **1,266 pass, 0 fail** — including 153 Compose UI tests that run on the JVM |
 | Android Lint | clean, against a baseline of four reviewed categories |
 | Debug APK | builds, `apksigner verify` passes |
 | Release APK | builds (minified, resource-shrunk), `apksigner verify` passes |
