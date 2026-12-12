@@ -49,13 +49,13 @@ by anything else in the app.** Everything below follows from that.
 The bottom layer is the important one. `ThermalPolicy`, `StorageBudget`,
 `RecordingProfileSelector`, `DeviceTierScorer`, `ImpactDetector`, `ProtectionPlanner`,
 `SegmentPlanner`, `PreviewFit`, `SpeedFilter`, `PowerPolicy` and `RecoveryPolicy` import nothing
-from `android.*`. They take value types in and return value types out. That is why 458 plain-JVM
-unit tests can exercise the whole decision surface of the app — the thermal ladder, the storage
+from `android.*`. They take value types in and return value types out. That is why the
+@@TESTS@@ JVM unit tests can exercise the whole decision surface of the app — the thermal ladder, the storage
 arithmetic, the event discriminators, the recovery schedule — in a few seconds, with no device.
 
 ## 2. Why a hand-written container instead of Hilt
 
-`core/RoadguardContainer.kt` is about 200 lines of `by lazy`. This is a deliberate choice, not
+`core/RoadguardContainer.kt` is about 400 lines, most of it `by lazy`. This is a deliberate choice, not
 an omission:
 
 * the app is a **single module** with roughly a dozen process-lifetime singletons and no
@@ -85,16 +85,20 @@ Two platform facts shape this (`docs/research/android-platform-restrictions.md`)
    **must be promoted from a resumed, visible Activity**. That visibility at promotion time is
    what latches the process's while-in-use camera grant for the life of the service.
 2. Consequently there is no legitimate way to start recording from `BOOT_COMPLETED` on
-   targetSdk 35+. Roadguard does not pretend otherwise; auto-start is "start when the app is
-   opened, or when power is connected while the app is open", and the UI says so.
+   targetSdk 35+. Roadguard does not pretend otherwise; auto-start is "start each time the
+   driver returns to the app, or when power is connected while the app is open", and the UI
+   says so. Power connected while the app is in the background is remembered and acted on when
+   the app next comes forward.
 
 A `camera` FGS keeps the *process* important but does not keep the *CPU* awake, so the service
 holds a `PARTIAL_WAKE_LOCK` for exactly as long as `RecordingUiState.holdsWakeLock` says: from
 the moment a start begins until the session's last MP4 has been finalised. That is later than
 "recording" ends, on purpose: a file without its closing index is unplayable, and a low-battery
 stop with the screen off is exactly when the CPU would otherwise sleep in between. The lock
-carries a 60-minute timeout that is renewed every 10 minutes while it is needed, so a crashed
-component cannot leak it for longer than an hour. Recovery holds it for at most five minutes
+carries a 60-minute timeout that is renewed every 10 minutes while it is needed — re-applied on a
+five-minute timer as well as on every state change, so a long quiet stretch such as a parked
+watch cannot outlive it — and a crashed component cannot leak it for longer than an hour. On
+battery, recovery holds it for at most five minutes; on external power, for the whole recovery
 (§3.2). Each finished clip is flushed to the storage medium before its index row is marked
 complete, so a power failure moments after a clip closes cannot leave a "complete" row for a file
 with no index (`docs/storage.md` §6).
@@ -128,9 +132,29 @@ Three more platform facts shape the service:
   when power is connected **while the app is open**" is owned by the Activity — the only place a
   camera service may legally be promoted — not by a service lingering between drives.
 * **An explicit Stop is remembered.** Pressing Stop latches a flag in `SessionJournal` that both
-  automatic starts (opening the app, vehicle power) honour: neither fires again until the driver
-  records by hand, which clears it (`AutoStartPolicy`). A device shutdown or a low-battery stop is
-  not a driver's Stop and does not latch it.
+  automatic starts (coming back to the app, vehicle power) honour: neither fires again until the
+  driver records by hand, which clears it (`AutoStartPolicy`). A device shutdown or a low-battery
+  stop is not a driver's Stop and does not latch it.
+* **Auto-start is considered once per return to the app.** The activity shows over the lock
+  screen, so every screen-off and screen-on is an activity stop and resume with Roadguard never
+  having left the top, and not every resume is a return. A return is any of: opening Roadguard
+  (a new activity); coming back to it after another app or the home screen covered it; unlocking
+  the phone while Roadguard is showing; or the screen waking with Roadguard showing, either while
+  the phone is on external power that was already connected when the screen went off (a phone
+  left in its cradle on permanent power: waking it is enough) or on a phone with no lock screen at
+  all. On battery, the screen merely lighting up with Roadguard shown over a still-locked lock
+  screen is **not** a return, so a recording that a power or parking rule ended is not restarted
+  by a stray screen wake; unlocking, or tapping Record (which needs no unlock), starts it. Power
+  connected while the screen was off is not a return either: it is the separate power-connected
+  trigger, decided by *When power is connected*. A cold launch that finds the phone already on
+  power does not count as power being connected.
+* **A crash closes the clip first.** `CrashFinalizer`, installed first in
+  `RoadguardApplication.onCreate`, is an uncaught-exception handler that asks the recorder to stop
+  and waits up to 2.5 s for the open clip to be finalised, then hands the exception to the
+  previous handler unchanged. The session token is advanced before the stop, so nothing queued
+  behind the crash can start another clip. It cannot help with a native crash, a kill by the
+  system or a power loss: no handler runs for those, and start-up salvage
+  (`docs/storage.md` §6.1) is what deals with the clip they cut off.
 
 ### 3.1 The segment loop
 
@@ -138,16 +162,37 @@ Three more platform facts shape the service:
 startSegment() ──► Recorder.start() ──► VideoRecordEvent.Status … ──► rollover due?
       ▲                                                                    │ yes
       │                                                                    ▼
-      └──────────────── onFinalize(previous) ◄──── stop() then start() immediately
+      │                                        prepareSegment(): next file, index row, rotation
+      │                                          (the current clip is still recording)
+      │                                                                    │
+      └──────────────── onFinalize(previous) ◄──── stop() then launchSegment(), no suspension between
 ```
 
-Rollover is `recording.stop()` followed immediately by the next
-`recorder.prepareRecording(...).start(...)`: the next file and its index row are prepared while
-the previous file is still finalising. CameraX's `Recorder` state machine explicitly queues a
-start issued while it is `STOPPING` and services it on finalize; that is the minimum-gap path
-AndroidX offers. A small gap remains unavoidable — the video `MediaCodec` is
-stopped and the next segment needs a fresh keyframe — and `docs/testing.md` records that this
-gap has no recorded measurement.
+Rollover prepares first. While the closing clip is still recording, `prepareSegment` creates the
+next file, writes its index row and fixes the rotation it will carry; only then is the current
+recording stopped and the next one started (`launchSegment`), with no suspension between the
+two. CameraX's `Recorder` state machine explicitly queues a start issued while it is `STOPPING`
+and services it on finalize; that is the minimum-gap path AndroidX offers, and the gap is the
+recorder's own rather than the recorder's plus a database write and two thread hops. A small
+gap remains unavoidable — the video `MediaCodec` is stopped and the next segment needs a fresh
+keyframe — and `docs/testing.md` records that this gap has no recorded measurement. When a
+profile change is waiting, the closing file is given a moment to finalise before the camera is
+rebound, because a rebind stops everything bound to the camera.
+
+**How long a clip runs** (`SegmentTargets`). The target is the driver's segment length, with two
+exceptions that only ever shorten the clip that is open, never the setting:
+
+* **After an event.** When an impact is accepted or the driver protects by hand, the clip being
+  recorded is closed 10 s later (`EVENT_TAIL_MS`), so the moment is on the disk in a playable
+  file even if the phone does not survive what follows. At most one early close per 60 s
+  (`EARLY_CLOSE_COOLDOWN_MS`), so a rough road cannot cut the drive into ten-second fragments.
+  Protection still covers the closed clip and the ones after it by time overlap (§11).
+* **When the phone may die without warning.** In battery-safe mode and at thermal `Critical`,
+  clips are capped at 60 s (`ThermalPlan.maxSegmentSeconds`), and the cap applies to the clip
+  already running as soon as it appears. A cap is never shorter than 20 s. The segment-length
+  setting itself is not changed.
+
+Both values are reasoned, not instrumented.
 
 `SegmentPlanner` decides *whether* to roll over, from one prioritised set of reasons:
 
@@ -174,7 +219,7 @@ A session ends only when the user, the power policy, a nearly flat battery or a 
 | --- | --- | --- |
 | Camera lost to another app, or an error CameraX recovers from | `Finalize` with `ERROR_SOURCE_INACTIVE` | wait for CameraX to reopen the camera and resume the moment it does; every third attempt rebinds anyway |
 | Encoder or muxer failure; the recorder refuses a segment | a `Finalize` error, or `start()` throwing | rebuild the camera session |
-| Frames stop with no error at all | the watchdog: no progress for 15 s while "recording" | stop the recording and rebuild the camera session |
+| Frames stop with no error at all | the watchdog, every 2 s: no progress for 10 s once a recording has produced frames, or 15 s while it waits for its first | stop the recording and rebuild the camera session |
 | A configuration the camera refuses | the bind failing | fall back to 720p30, then 480p30, with no stabilisation, HDR, second camera or burn-in, and remember the refusal for the session |
 | Storage full, nothing left to trim | `ERROR_INSUFFICIENT_STORAGE` | trim, then retry once there is room |
 | Storage missing, typically a card removed | the next file cannot be created | retry until the volume is writable again |
@@ -183,9 +228,10 @@ A session ends only when the user, the power policy, a nearly flat battery or a 
 The schedule is 1, 2, 4, 8 and 15 seconds, then once a minute for as long as the session lasts.
 It used to give up after five consecutive failures — about thirty seconds — which turned every
 transient problem longer than half a minute into the end of recording for the rest of the drive.
-The driver is alerted after 30 seconds of reconnecting. The wake lock is held for the first five
-minutes of an episode; after that, attempts continue only while something else has the phone
-awake, so a long outage cannot become a long battery drain. An episode ends once a restarted
+The driver is alerted after 30 seconds of reconnecting. On battery the wake lock is held for the
+first five minutes of an episode; after that, attempts continue only while something else has the
+phone awake, so a long outage cannot become a long battery drain. On external power it is held
+for the whole episode (`RecoveryPolicy.holdsWakeLock`). An episode ends once a restarted
 recording has run cleanly for 20 seconds.
 
 A file that finalised with an error is *inspected*, not written off. CameraX documents that a
@@ -210,6 +256,12 @@ its next step. A Stop pressed during the start-up countdown, or landing mid-roll
 can never be followed by a segment nobody asked for. A recovery attempt that has begun is never
 cancelled part-way; only one still waiting out its delay is replaced, because cancelling mid-bind
 would leave the camera bound to a configuration the controller has no record of.
+
+The ten long-lived collectors that drive the recorder — settings, thermal, power transition,
+battery, camera error, camera open, location, rotation, the tick and the watchdog — are each
+supervised on their own (`SupervisedCollector.kt`). One that throws is logged and restarted after
+1 s; one restarted five times within a sliding minute is left down and logged as an error. A
+failure in one no longer cancels the others.
 
 ### 3.4 Parking: pausing a recording that has stopped moving
 
@@ -247,7 +299,7 @@ was promoted from a visible Activity, and only while it keeps running may the ca
 without the app on screen (§3). The screen is allowed to sleep, as in battery-safe mode.
 
 **Resuming** happens on any of: the `MovementWatch` seeing the car move off — sustained moderate
-shaking (5 of 8 seconds between 0.12 and 2 m/s², the phone not turning) *with the phone still
+shaking (3 of the last 5 seconds between 0.12 and 2 m/s², the phone not turning) *with the phone still
 sitting within 25° of the pose it was parked in*, which is what stops a driver who took the phone
 with them from starting a recording in their pocket; GNSS at 18 km/h or more on three consecutive
 fixes, whatever the pose, when something else has GNSS running (Roadguard does not turn it on
@@ -258,7 +310,7 @@ the vehicle is already moving there is no start-up countdown.
 
 **Sleeping** ends the session the way a stop does, so the service stands down and Roadguard
 holds no wake lock, sensor or receiver at all. It does *not* set the explicit-Stop latch, so
-opening the app or power arriving while it is open starts recording as usual, and a quiet
+a return to the app, or power arriving while it is open, starts recording as usual, and a quiet
 notification says what happened and records again with one tap. Recording cannot come back by
 itself from here: once the service has gone, Android does not let an app start the camera from
 the background, and keeping the service alive indefinitely would be neither "lowest power" nor
@@ -471,7 +523,9 @@ Principles, in order:
 1. **Recording is never stopped for heat.** Even at `Critical` the plan keeps recording.
 2. **Spend the cheapest thing first.** Display, map and preview are shed before recording
    quality is touched — they cost real power and contribute nothing to the evidence. At
-   `Elevated`, recording quality is untouched by design.
+   `Elevated`, recording quality is untouched by design, and the screen is dimmed. At `High` the
+   resolution is kept and frame rate, bitrate and the burned-in overlay pay instead; only
+   `Critical` lowers the resolution, and it also caps clips at 60 s.
 3. **Never flap.** Escalation is immediate; de-escalation needs the cooler reading to hold for
    `DEESCALATE_HOLD_MS = 90_000` and then steps down one level at a time.
 4. **Act before the platform throttles.** `getThermalHeadroom()` is used as an early warning at
@@ -493,12 +547,19 @@ because of its RAM, core mix and clock ceiling — not because it is a Moto G04.
 
 `RecordingProfileSelector` then answers the specification's actual question: not "the highest
 thing the hardware admits to" but **the highest quality this device can sustain for hours**.
-So `AUTO_CEILING` is `HD` for `Baseline` and `FHD` for both `Standard` *and* `Capable`: 4K on a
-phone is a well-known thermal cliff, and a slightly lower-quality recording that survives the
-drive beats a better one that stops. 4K remains available manually, with a warning.
+So `AUTO_CEILING` is `FHD` on every tier — `Baseline`, `Standard` and `Capable` — provided a
+*hardware* encoder confirms 1080p at 30 fps; without that confirmation Auto records 720p. 1080p
+is what keeps a number plate readable at a useful distance (the arithmetic is in
+`docs/device-profiles.md`); 4K on a phone is a well-known thermal cliff, and a slightly
+lower-quality recording that survives the drive beats a better one that stops. 4K remains
+available manually, with a warning.
 
 Selection order: requested → thermal step-down → what the camera and a hardware encoder
-actually support → frame-rate caps → bitrate (only overridden when deliberately reducing).
+actually support → frame-rate caps → bitrate. The bitrate comes from the *Recording detail*
+setting (`BitrateSetting`): a table for "Longest recording" and "Balanced (recommended)", the
+default, which gives 1080p30 8 Mbps; "Highest detail" leaves it to the phone's own encoder
+profile. The thermal plan's bitrate scale is applied after, and the result is held inside the
+range the encoder reports.
 Every step appends a plain-English line to `rationale`, which Diagnostics displays, so "why did
 Auto pick 720p?" always has an answer on the device.
 
@@ -526,17 +587,25 @@ a `Context.getExternalFilesDirs()` entry rather than a fixed path — the abilit
 Moto G04's microSD card by choosing a different volume. The trade-off (uninstalling deletes the
 footage) is stated in the UI and in `docs/storage.md`.
 
-**Segments are never moved or renamed after they are written.** Protection is a sidecar file
-plus a Room row, so there is no window in which a half-finished move loses the very footage an
-event was protecting — and protection survives loss of the index.
+**A finished, playable segment is never moved or renamed.** Protection is a sidecar file plus a
+Room row, so there is no window in which a half-finished move loses the very footage an event was
+protecting — and protection survives loss of the index. The only files ever moved are ones that
+cannot be played, into quarantine. A new clip or track file never takes a name that already
+exists on disk.
 
 `StorageBudget` is pure arithmetic: a reserve of `max(1 GiB, 4% of volume)` capped at 4 GiB,
-trimming at 0.97 of the effective budget down to 0.90, and `planCleanup` that keeps the newest
-two segments no matter what the budget says. See `docs/storage.md`.
+trimming at 0.97 of the effective budget down to 0.90, and `planCleanup` that deletes the oldest
+unprotected clips by insertion order (row id, so a clock change cannot reorder deletion) and keeps
+the newest two no matter what the budget says. See `docs/storage.md`.
 
-`StorageReconciler` runs at start-up and handles five documented divergence cases between the
-filesystem and the index. Its bias is always to **keep footage**: unreadable or unexpected
-files are quarantined, never deleted.
+`StorageReconciler` runs at start-up and handles ten documented divergence cases between the
+filesystem and the index. Its bias is always to **keep footage**: unreadable or unexpected files
+are quarantined, not deleted. It works in two phases. The first repairs the index and
+quarantines, copies nothing, and releases the recorder when it ends; the second, in the
+background, tries to rebuild a playable copy of each clip that lost its index (`Mp4Salvage`),
+leaving the original in quarantine untouched. Quarantine has a lifetime: files there are deleted
+14 days after they were moved in, unless they are the only copy of protected footage. Details in
+`docs/storage.md`.
 
 ## 10.1 Trips and tracks
 
@@ -596,6 +665,28 @@ invented; §41 is explicit about that. Only `material-icons-core` is a dependenc
 `material-icons-extended` would add several MB.
 
 Four themes: Light, Dark, System and OLED-black.
+
+**Over the lock screen.** The activity shows over the lock screen, so a phone locked in its
+cradle still shows, and can still stop, the recording. Without the unlock a person holding the
+phone can use the driving screen (record, stop, protect), the list of recordings, the player and
+About. Everything else needs the device unlock (`UnlockGate`): every other screen — Settings,
+Storage, Diagnostics, Location reminders and the place editor — and, on the open screens,
+deleting a clip or a trip's clips, removing protection, sharing a clip, opening or sharing a GPX
+track, switching the microphone on or off and retrying the map download. Showing or hiding the
+map, preview zoom, re-centring the map and silencing a reminder stay open on purpose.
+`RoadguardDestination.requiresUnlock` is an exhaustive `when`, so a new screen has to take a side
+before the app compiles. When the phone locks with a gated screen anywhere on the back stack, the
+app returns to the driving screen on resume. See `docs/privacy.md` §5.
+
+**The screen while recording** (`ScreenSaverPolicy`). After 30 s without a touch during a
+recording the screen follows the *While recording, dim the screen* setting: keep it bright, dim
+it (window brightness right down, map moved once per fix), or black it out (a black screen with
+"● REC hh:mm · tap to show", the camera preview detached and the map not drawn; the line moves to
+a different place each minute, and the touch that wakes the screen presses nothing else). It
+never lets the screen sleep, so the phone does not lock mid-drive. Nothing is dimmed while the
+recorder is not writing frames, so any failure wakes the screen, nor while a dialog is open over
+the driving screen. From thermal `Elevated` up, the screen is dimmed even when the setting says
+keep it bright.
 
 ## 14. What is intentionally absent
 

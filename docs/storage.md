@@ -15,7 +15,7 @@ Everything sits under the app's own external files directory —
 | Directory | Contents |
 | --- | --- |
 | `recordings/` | loop segments (`.mp4`) and protection sidecars (`.protected.json`) |
-| `quarantine/` | files the inspector could not verify — kept, never deleted |
+| `quarantine/` | files the inspector could not verify — kept for 14 days, longer if they are the only copy of protected footage (§6) |
 | `tracks/` | one GPX track per trip, while the GPX switch is on (the default); deleted with the trip's last clip — see [`trips-and-tracks.md`](trips-and-tracks.md) |
 | `diagnostics/` | exported diagnostics reports |
 | `maps/` | the installed offline map archive |
@@ -84,7 +84,10 @@ history the loop holds** and **how long until deletion begins** — both tagged 
 ## 4. What gets deleted, and what never does
 
 `StorageBudget.planCleanup` takes unprotected, **complete** segments oldest first and deletes
-until `bytesToFree` is satisfied. Two guards:
+until `bytesToFree` is satisfied. "Oldest" means first recorded, in the order the index inserted
+the rows (row id), not by start time: a start time is the phone's wall clock, which can jump
+backwards, and sorting by it could put the clip recorded a minute ago first in the queue. The
+guards:
 
 * **Protected segments are not candidates.** Ever. Loop pressure never deletes footage attached
   to an event or marked by the user.
@@ -101,13 +104,22 @@ write back a whole copy of the row read before the clip closed, which could sile
 protection applied to that clip moments earlier — an impact near the end of a segment — and
 leave the footage for the loop to delete.
 
+When deleting unprotected clips cannot free enough for recording to go on — free space would
+still be under the reserve, or the loop could never reach its viable minimum — unreadable files in
+quarantine are deleted next, oldest first, before recording is refused. Only if the whole quarantine would cover the shortfall: otherwise recording is refused
+anyway, and deleting them would have bought nothing. Quarantined files that are the only copy of
+protected footage are never part of that trim (§6). The Storage screen says what a clean-up did:
+"Freed X by deleting N old clip(s)", with "and M unreadable file(s) from quarantine" when
+quarantine was trimmed too.
+
 When protected footage alone exceeds `protectedWarningBytes` (default 2 GB), the user is warned
 that protected files are consuming the volume. Roadguard does not resolve that for them: it is
 their evidence, and deleting it is their decision.
 
 ## 5. Protection is never a move
 
-**No video file is ever renamed or moved after it is written.** Protected footage stays in
+**No playable video file is ever renamed or moved after it is written** (the only files ever
+moved are ones that cannot be played, into quarantine — §6). Protected footage stays in
 `recordings/`, marked in two independent places:
 
 1. a sidecar file, `<name>.mp4.protected.json`, and
@@ -129,16 +141,16 @@ design. It also means protection survives total loss of the database.
 ## 6. Start-up reconciliation
 
 Roadguard assumes the last run ended badly, because sooner or later it did.
-`StorageReconciler` runs once at start-up, before the recorder can index anything, and repairs
-ten defined divergences:
+`StorageReconciler` runs once at start-up and handles eleven defined situations — ten it repairs,
+and one it deliberately leaves alone:
 
 | Situation | Cause | Repair |
 | --- | --- | --- |
-| Row marked incomplete | killed mid-recording | inspect the file; index it if playable, quarantine it if not |
-| Newest finished clip with no index, or an index cut short | power lost before the file reached the disk | quarantine it |
+| Row marked incomplete | killed mid-recording | inspect the file; index it if playable, quarantine it if not, and try to salvage what was quarantined (§6.1) |
+| Newest finished clip with no index, or an index cut short | power lost before the file reached the disk | quarantine it, and try to salvage it (§6.1) |
 | File whose index and media are whole but whose metadata cannot be read | the platform's metadata reader failing for a moment | leave it exactly where it is; check it again next start |
 | Row with no file | user deleted it, or the card was swapped | drop the row — only while other recordings are present |
-| File with no row | crash between muxer finalise and index insert | inspect and adopt it |
+| File with no row | crash between muxer finalise and index insert | inspect and adopt it; quarantine it if it has no index, and try to salvage it (§6.1) |
 | File with a protection sidecar but an unprotected row | crash between marking and indexing | re-apply protection |
 | Event stuck awaiting post-roll | killed just after an impact | close it with whatever footage exists |
 | Clip with no trip | recorded before trips existed, or adopted above | group by the 2-minute gap rule and assign |
@@ -147,8 +159,14 @@ ten defined divergences:
 | GPX file with no trip | leftover of a dropped trip | delete it |
 
 **The bias throughout is to keep footage.** A file that cannot be verified is moved to
-`quarantine/` and reported — never deleted. The truncated segment may be exactly the one the
-user needs, and a human with a repair tool can do more with it than Roadguard can.
+`quarantine/` and reported, not deleted at start-up. The truncated segment may be exactly the one
+the user needs. Roadguard tries to rebuild a playable copy (§6.1), and the original stays in
+quarantine, untouched, for a person with a repair tool. Quarantine has a lifetime (§6.2).
+
+**Protection follows a clip into quarantine.** A clip that is protected, or that overlaps an
+impact the last run was still collecting post-roll for, gets its protection sidecar before its
+file is moved or its row dropped: the clip being written when the phone lost power is often the
+post-roll of the impact that mattered.
 
 **The index is never emptied on the strength of an empty folder.** Every repair compares the index
 with a directory listing, and that listing is only meaningful when the folder is the one the rows
@@ -193,10 +211,74 @@ metadata failure cannot send a good clip to quarantine.
 `ReconcileReport` is surfaced in Diagnostics, so a user who lost power mid-drive can see
 precisely what was repaired.
 
-Reconciliation only ever judges what an *earlier* run left behind. The recorder waits up to ten
-seconds for it before writing anything, and files this process created are skipped regardless: an in-progress
-MP4 has no index yet, so it looks exactly like a truncated one and would otherwise be quarantined
-out from under the recorder.
+Reconciliation only ever judges what an *earlier* run left behind. The recorder waits for phase
+one (§6.1) — at most ten seconds — before writing anything, and files this process created are
+skipped regardless: an in-progress MP4 has no index yet, so it looks exactly like a truncated one
+and would otherwise be quarantined out from under the recorder.
+
+### 6.1 Salvage: rebuilding a clip that lost its index
+
+A clip being written when the app was killed, crashed in native code or lost power holds all of
+its video and none of the index a player needs (§7). It is still moved to quarantine at the next
+start. Roadguard then tries to **rebuild a playable copy** in `recordings/` under the clip's
+original name (`Mp4Salvage`). The original in quarantine is never modified.
+
+**Two phases**, so the first recording after a crash is not held up by copying whole files:
+
+1. `StorageReconciler.reconcile` repairs the index and quarantines, and copies nothing. A clip
+   waiting to be rebuilt keeps its row, marked unfinished, with its trip, its events and its
+   protection. The recorder's start gate is released when this phase ends.
+2. `StorageReconciler.salvagePending` then runs in the background and does the rebuilding.
+
+While a rebuild is pending, the list of recordings shows that clip as "The file is missing. It may
+have been removed or quarantined."; when the rebuild succeeds the same entry becomes playable,
+marked recovered, and Diagnostics' start-up note for the file stops ending "salvage pending". If
+the process dies between the phases, the original is still in quarantine and the row is dropped at
+the next start as a missing file. A salvage is deliberately not retried from quarantine on a later
+start: one that crashed the process in native code would then crash every start.
+
+**How.** Salvage walks the media data as length-prefixed NAL units, groups them into frames and
+finds the key frames. The decoder configuration comes from parameter sets in the media itself
+(H.264 only) or, failing that and always for HEVC, from a complete clip recorded with the same
+codec and frame size (a "donor"). The new file is written under a temporary name, checked with
+`Mp4Inspector` (it must be playable, the right size and a plausible length) and, when the
+configuration was borrowed from a donor, must also decode a frame; only then is it renamed into
+place. Timing is rebuilt at a constant frame rate — the one the clip's index row records, or for
+a file with no row that of the clip recorded nearest it — so it is approximate;
+the frames themselves and their order are exact. The last incomplete frame is dropped.
+
+The rebuilt clip keeps its row (trip, events, protection), and its profile label gains
+" (recovered)"; a file that had no row is indexed as "unknown (recovered)". The player marks it:
+"Recovered: this clip was cut off before it was finished, and Roadguard rebuilt it. Its timing is
+approximate."
+
+**Refused**, leaving the clip in quarantine with the reason in the start-up notes: a clip with an
+audio track (the microphone was on); B-frames or reordered pictures; a codec other than H.264 or
+HEVC; HEVC with no donor; no parameter sets and no donor; under one second of video; a first frame
+that is not a key frame; anything that does not parse; free space below the clip's size plus
+1 GiB. At most three clips are salvaged per start.
+
+**What has been checked.** Salvage has been run end to end in the build container on clips made
+with `ffmpeg` (H.264 by libx264, HEVC by libx265), cut before or inside their index: the frames
+decode, to pictures identical to the originals. It has **not** been checked against a file
+truncated by a phone's own muxer — there is no recorded test of that.
+
+### 6.2 How long quarantine keeps a file
+
+Quarantine used to keep files for ever, which on a phone that is often killed slowly turned into
+gigabytes the loop could never reclaim. Now:
+
+* a file is deleted **14 days** after it was moved in, checked at most every six hours. Its age is
+  counted from the move; where the file system refuses to restamp the file, a small marker file
+  `<name>.quarantined-at` beside it carries the time;
+* under storage pressure, quarantine is trimmed after the loop has given up all it can (§4);
+* a quarantined clip whose protection sidecar exists — including one quarantined under a
+  suffixed name such as `X.1.mp4` — is exempt from both, **unless** a rebuilt copy of it stands in
+  `recordings/`: that copy carries the protection, and the damaged original then follows the
+  ordinary lifetime;
+* the Storage screen has a **Delete unreadable files** button that empties quarantine, protected
+  files included, after a confirmation and the device unlock. Both lifetime figures are reasoned,
+  not instrumented.
 
 ## 7. Verifying a file
 
@@ -211,10 +293,11 @@ out from under the recorder.
 | `Missing` | the file is gone |
 
 `TruncatedNoIndex` is the interesting one, and it is named honestly: the video data is probably
-all there, but without a `moov` atom no ordinary player will open it. **Roadguard does not claim
-to repair such files.** It quarantines them, reports the verdict verbatim, and leaves them
-intact for a tool like `untrunc` or `ffmpeg`. Writing a half-working MP4 repairer into the hot
-path of a dashcam would be a worse outcome than saying "this file is damaged, here it is".
+all there, but without a `moov` atom no ordinary player will open it. Roadguard quarantines such a
+file, reports the verdict verbatim, and at start-up tries to rebuild a separate playable copy
+(§6.1), refusing anything it is unsure of. The quarantined original is never altered, so it is
+still there for a tool like `untrunc` or `ffmpeg`. The rebuilding runs after the recorder has
+been released, never in the recording path.
 
 ## 8. Failure modes and what happens
 
@@ -225,9 +308,10 @@ path of a dashcam would be a worse outcome than saying "this file is damaged, he
 | Free space below the reserve at start-up | recording does not start; the Storage screen explains what to free |
 | Write error mid-segment | classified by `handleFinalizeError`; the file is inspected and kept if playable, and recording is restarted with backoff for as long as the session lasts (`docs/architecture.md` §3.2) |
 | Phone switched off while recording | the shutdown broadcast closes the current file first |
-| Battery flat while recording | recording stops cleanly at 3 % (not charging) and the clip is closed; a phone that dies sooner loses only the clip in progress, which is quarantined. A session cannot be started on a battery already at the floor |
+| Battery flat while recording | recording stops cleanly at 3 % — on battery, or on a charger whose level is falling — and the clip is closed; in battery-safe mode clips are capped at 60 s, so a phone that dies sooner has at most a minute in the open clip, which is quarantined and salvaged if it can be (§6.1). A session cannot be started on a battery already at the floor |
 | Chosen volume not mounted at start | recording refuses with a "storage volume is not available" blocker rather than writing onto another volume, and reconciliation stands down |
-| App killed while recording | the clip in progress is repaired or quarantined on the next start, and a notification offers to resume recording with one tap |
+| App crashes (an exception in Kotlin or Java code) while recording | the crash finaliser stops the recording and waits up to 2.5 s for the clip to close before the process dies (`docs/architecture.md` §3) |
+| App killed, native crash or power loss while recording | the clip in progress is repaired, or quarantined and salvaged if it can be (§6.1), on the next start, and a notification offers to resume recording with one tap |
 | Database corrupt or deleted | the reconciler adopts every file it finds and re-applies protection from sidecars. No footage is lost |
 
 ## 9. Storage per hour
@@ -244,10 +328,11 @@ those figures are calculated, not measured on the target hardware.
 
 | Claim | Status |
 | --- | --- |
-| Reserve, budget, trim trigger/target arithmetic, including edge cases at zero and at the cap | **Verified** — `StorageBudgetTest`, 32 JVM tests, passing |
+| Reserve, budget, trim trigger/target arithmetic, including edge cases at zero and at the cap | **Verified** — unit tested (`StorageBudgetTest`) |
+| Cleanup order is insertion order; quarantine lifetime, protection exemption and pressure trim | **Verified** — unit tested (`StorageBudgetTest`, `StorageHygieneTest`) |
 | `keepNewest` prevents deleting the newest segments under any budget | **Verified** — unit tested |
 | A trip and its GPX track are removed only once its last clip is gone, never while recording | **Implemented and reviewed;** the pruning runs inside the same cleanup and delete paths as the footage, and needs a real Room database to test end to end |
 | Protected segments are never cleanup candidates | **Verified** — unit tested |
-| Reconciler repair table | **Implemented and reviewed; not covered by an end-to-end test.** Reconciliation needs a real filesystem and a real Room database, which is an instrumentation test — see `docs/testing.md` |
+| Reconciler repair table, both phases, and salvage | **Unit tested under Robolectric** — `StorageReconcilerTest` runs against an in-memory Room database and a real temporary folder, and `Mp4SalvageTest` against clips cut short. Not run on a phone; salvage has not been checked against a file truncated by a phone's own muxer (§6.1) |
 | Behaviour when a microSD card is physically removed mid-recording | **No recorded test result.** Roadguard has recorded real drives on phones, but no test of pulling a card mid-recording has been written down |
 | Sustained write behaviour on low-end eMMC over hours | **No recorded measurement.** Roadguard has recorded real drives on phones, but no write-rate or timing figure from them has been written down |

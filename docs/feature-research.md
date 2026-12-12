@@ -20,7 +20,8 @@ of Roadguard's defaults come from**.
 | Feature | Notes |
 | --- | --- |
 | Segmented loop recording | 1 / 3 / 5 / 10-minute segments, oldest-first deletion |
-| Automatic quality selection | from a runtime capability probe, never a model name |
+| Automatic quality selection | from a runtime capability probe, never a model name: 1080p30 wherever a hardware encoder confirms it, otherwise 720p |
+| Recording detail | three bitrate positions; Balanced, the default, records 1080p30 at 8 Mbps |
 | Correct orientation | portrait phone → portrait video, landscape → landscape |
 | Burned-in overlays | date/time, speed, coordinates, weather — each independently toggleable |
 | On-screen HUD | separate from the burned-in overlay; costs nothing |
@@ -31,14 +32,17 @@ of Roadguard's defaults come from**.
 | Pre/post-event protection | 30 s / 60 s by default, configurable |
 | Thermal management | a four-level ladder with its own engine |
 | Storage safety | a reserve the loop cannot spend, and a floor under deletion |
-| Start-up repair | ten defined divergence cases, biased toward keeping footage; never empties the index on an empty folder |
+| Start-up repair | ten defined divergence cases, biased toward keeping footage; never empties the index on an empty folder; rebuilds a playable copy of a clip that lost its index where it safely can |
+| Crash safety | a crash in app code closes the clip being recorded first; a clip is closed 10 s after an impact or a manual protect; clips are capped at 60 s when the phone is likely to die (battery-safe mode, thermal `Critical`) |
 | In-app gallery and player | Media3, with protect/unprotect and share |
 | Trips | clips grouped into drives by a 2-minute gap rule, named from the offline map (suburbs by default, cities between cities) |
 | GPX track per trip | **on by default**; opens in CoMaps or Organic Maps from the gallery, deleted with the trip's last clip |
 | Diagnostics with provenance | every value tagged measured / inferred / simulated / not reported |
 | Four themes | Light, Dark, System, OLED-black |
 | Power-event actions | start on power connected; four choices on disconnect |
-| Battery-safe threshold | reduce work below 15 % |
+| Battery-safe threshold | reduce work at or below 15 %, on battery or on a charger that cannot keep up |
+| Screen dimming while recording | dims, or blacks out, the screen after 30 s untouched while recording |
+| Lock-screen protection | the app shows over the lock screen; anything that deletes, shares, unprotects or changes settings needs the device unlock |
 | Pause when parked | **on by default**: pauses after 10 min verifiably still, resumes by itself on moving off, switches off after a further 30 min; see `docs/architecture.md` §3.4 |
 | Location reminders | a gentle chime while parked at places chosen on the offline map, as a reminder to switch Roadguard off; triggered by parking's own verdict, see `docs/architecture.md` §3.5 |
 | Microphone recording | **off by default**, permission requested only when enabled |
@@ -76,6 +80,7 @@ of Roadguard's defaults come from**.
 | Night assist | Auto | reasoned |
 | Recording zoom | **1.0×** | specification (§6) — anything else permanently narrows the recorded field of view |
 | Microphone | **Off** | specification (§29), reinforced by Australian audio-recording law varying by state |
+| Recording detail | **Balanced (recommended)** — 1080p30 at 8 Mbps | reasoned: 8 Mbps is the conventional floor for plates that stay readable in motion with hardware H.264, and holds about twice what a phone's own 17–20 Mbps would; see `docs/device-profiles.md` §3.1. Existing installs that had chosen a resolution by hand get "Highest detail", the bitrate they recorded with before |
 
 ### Preview and UI
 
@@ -88,6 +93,7 @@ of Roadguard's defaults come from**.
 | Orientation | Follow device | specification (§3) |
 | Keep screen on | On | reasoned: a dashcam whose screen sleeps looks broken; the thermal ladder handles the cost |
 | Screen-off dimming | On | reasoned |
+| While recording, dim the screen | **Dim after 30 seconds** for new installs; installs that had finished setup before the setting existed keep the screen bright | reasoned: the display is the largest single draw on a phone and the largest source of heat on a dashboard, and the recording does not need it |
 
 ### Overlays
 
@@ -115,10 +121,11 @@ of Roadguard's defaults come from**.
 | Protected-footage warning | 2 GB | reasoned: enough to notice before protected files crowd the loop |
 | Volume | Default (built-in) | reasoned: removable is offered, not assumed |
 
-At 5 GB the loop holds roughly 4 hours at 720p30 or 2 hours at 1080p30 by the app's bitrate
-model — which is a comfortable commute and a thin road trip. `docs/benchmarking.md` §2 gives the
-arithmetic and is explicit that real device bitrates may halve those figures, which is why the
-Storage screen reports a *measured* rate instead.
+At the default 1080p30 and 8 Mbps, 5 GB holds about 83 minutes, as arithmetic — a comfortable
+commute and a thin road trip; "Longest recording" stretches that to about 1.9 hours, and
+"Highest detail" can cut it to about 33–39 minutes. `docs/benchmarking.md` §2 gives the
+arithmetic and is explicit that the encoder has the last word, which is why the Storage screen
+reports a *measured* rate instead.
 
 ### Location, power, map
 
@@ -153,7 +160,7 @@ trade-off existed, the higher priority won, visibly:
 | Priority | Where it wins something else |
 | --- | --- |
 | 1. Recording reliability | Auto caps at 1080p even on fast hardware; no parking mode rather than a broken one; no vision features competing with the encoder |
-| 2. Thermal management | the map is frozen and then destroyed before recording quality is touched; `Elevated` costs the user nothing |
+| 2. Thermal management | the screen is dimmed and the map frozen and then destroyed before recording resolution is touched; `Elevated` costs the recording nothing |
 | 3. Storage safety | 1 GiB minimum reserve; `keepNewest = 2`; a map download checks the recorder's reserve first |
 | 4. Event protection | overlap-not-containment segment selection; protection survives loss of the database; manual protect outranks every classifier |
 | 5. Correct orientation | no invented angle system — `snapToSurfaceRotation` and nothing more |

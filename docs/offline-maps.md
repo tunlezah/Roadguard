@@ -122,7 +122,8 @@ first run ─► catalogue (assets/map_packages.json)
                 ├─ storage budget check (same reserve the recorder uses)
                 │
                 ├─ download to <name>.part  ── resumable, progress, pause, cancel
-                │       └─ SHA-256 verified when the catalogue publishes one
+                │       ├─ size ceiling: published size + half again (at least 64 MiB more)
+                │       └─ SHA-256 verified when the catalogue pins one (none does)
                 │
                 ├─ structural verify: plausible size, published size, magic bytes,
                 │       PMTiles v3 header, vector tile type, usable zoom range, and
@@ -141,6 +142,23 @@ Properties that follow from that order:
   There is no state in which the app believes it has a map it does not have.
 * **`fd.sync()` before the file is considered complete**, so an unflushed tail cannot fail
   verification on the next start for a reason the user could not act on.
+* **The published size is a ceiling, not an exact figure.** The archive can be republished by
+  its own workflow, so its bytes may legitimately differ from what an installed build's catalogue
+  says; an exact match would make every installed build fail every map install after the first
+  republish. The ceiling is the published size plus half as much again, and never less than
+  64 MiB more (`MapDownloader.ceilingFor`). A stale partial file above it, a server that
+  announces a size above it, or a stream that passes it is refused, so a runaway or hostile
+  server cannot fill the phone. At the other end, a download that ends more than 1 % (and at
+  least 64 KiB) short of the published size has not finished: it fails, keeps its partial file,
+  and resumes next time.
+* **A resume asks for the rest of the same version of the file.** The response that began the
+  partial file leaves its validator — a strong `ETag`, else `Last-Modified` — in a small file
+  beside it, and a resume sends it back as `If-Range`. If the archive was republished in between,
+  the server sends the whole new file and the old partial is discarded, instead of the new
+  file's tail being joined to the old file's head. A server that answers a resume with "nothing
+  more" (HTTP 416) when the partial file is already as long as the archive means the download had
+  finished before the app was stopped: the file is checked and installed. A 416 against a
+  partial file that is too short discards it and starts again, once.
 * **The storage budget is checked first**, using the same reserve the recorder respects. A map
   download can never eat the recording headroom.
 * Progress reporting is throttled to whole percents and a minimum interval, so a 250 MB download
@@ -171,9 +189,20 @@ help — but choosing a different one may.
 
 ### Corruption recovery
 
-A failed checksum deletes the partial and starts again. A failed structural verify does the
-same. An installed archive that the renderer cannot read is re-installable from the Storage
-screen, which deletes the directory and marker and repeats the flow.
+A failed checksum deletes the partial and starts again, as does a download past the size
+ceiling. A failed structural verify does the same. A download that merely stopped short keeps
+its partial file for the next attempt. An installed archive that the renderer cannot read is
+re-installable from the Storage screen, which deletes the directory and marker and repeats the
+flow. Retrying a failed download from the driving screen needs the device unlock when the phone
+is locked.
+
+### Reading an archive is bounded
+
+The archive is downloaded data, so the parsers that read it on the phone treat it as untrusted.
+A vector-tile length check cannot overflow; gzip inflation is bounded (64 MiB per block, 16 MiB
+for the metadata); packed-varint fields are limited to 65,536 values; and
+PMTiles directory entry counts are bounded. A hostile or corrupt block is refused rather than
+allowed to make the parser allocate without limit.
 
 ### Recording never waits for the map
 
@@ -254,15 +283,27 @@ it is run, which is the correct outcome — it stops the workflow publishing an 
 reject at install time. Making it useful again means pointing it at a Protomaps-basemap build, or
 regenerating the styles for Shortbread. The file carries the same warning at the top.
 
+The workflow is split into **two jobs** so its write token never sits beside downloaded code.
+`build` holds a read-only token; it runs the downloaded tools — planetiler and the go-pmtiles
+CLI, both still fetched at whatever version is current when the job runs (pinning them is the
+owner's to do) — and hands the archive over as an artifact. `publish` holds the write token on a
+fresh runner, runs no downloaded code, measures the archive's size and SHA-256 itself, and
+validates everything it reads from the artifact. The `tag` and `area` inputs are validated, and
+reach scripts only through the environment. Its actions are pinned to commit SHAs. **The workflow
+has not been run since this change.**
+
 For the record, the archive that path produced and verified earlier was 1,133,229,927 bytes,
 sha256 `e5f65fad26e753c62ea13fda37b4ae90e5b79af52e1c841e30deb80194b0dfd8`, PMTiles v3, mvt, z0–14,
 clustered, `pmtiles verify` clean.
 
 ### Why no checksum is pinned
 
-The catalogue ships `sha256: ""` for every package, deliberately. The assets are rebuilt in place by
-their own workflow, so a pinned hash would eventually make Roadguard reject a perfectly good map —
-a self-inflicted outage with no upside.
+The catalogue ships `sha256: ""` for every package, deliberately — the owner's decision, stated in
+the catalogue's own `_comment`: "the assets can be republished by their own workflow, and a stale
+pinned hash would make Roadguard reject a perfectly good archive." So a pinned hash would
+eventually make Roadguard reject a perfectly good map — a self-inflicted outage with no upside.
+The downloader still checks a SHA-256 whenever a catalogue entry pins one; the shipped catalogue
+pins none. What bounds the download instead is the size ceiling in §3.
 
 Verification is structural instead, and it is *stronger* for the failure that actually matters. See
 §3: a checksum answers "are these the bytes I expected"; it cannot answer "will the style draw
@@ -293,7 +334,8 @@ licence condition, not a courtesy.
 | Every `source-layer` the styles draw exists in **every** one of the eight archives | **Verified** — checked against all eight; this is the check that would otherwise be a blank map |
 | The `kind` values the style filters on are really present | **Verified** by decoding MVT tiles from the archives (Sydney z14, Wagga z13, Dubbo z12, Albury z6) and counting features per value |
 | Styles are valid JSON with 18 layers, asset-relative glyphs and sprites, and the source-layer set the installer enforces | **Verified** — `MapAssetTest`, 12 JVM tests, reading the shipped assets |
-| A wrong-schema, raster, truncated, or too-coarse archive is rejected with a stated reason | **Verified** — `PmtilesArchiveTest`, 18 JVM tests |
+| A wrong-schema, raster, truncated, or too-coarse archive is rejected with a stated reason | **Verified** — `PmtilesArchiveTest`, 21 JVM tests |
 | The style renders acceptably on a Mali-G57 MP1 | **No recorded measurement.** The 18-layer budget is reasoning about draw calls, not a measured frame rate |
-| Install/resume/cancel/corruption paths behave as described | **Implemented and reviewed; the verification step is now unit tested, the rest is not.** The download and install paths need a real filesystem and network — an instrumentation test, see `docs/testing.md` |
+| The size ceiling, the short-download resume and the bounded parsers | **Verified** — unit tested (`MapDownloaderTest`, `PmtilesReaderTest`, `VectorTileDecoderTest`, `PmtilesArchiveTest`) |
+| Install/resume/cancel/corruption paths behave as described on a phone | **Implemented and reviewed; the verification step and the downloader are unit tested, the rest is not.** The install path end to end needs a real filesystem and network — an instrumentation test, see `docs/testing.md` |
 | The map renders on a phone after a real download | **No recorded test result.** The archives, the schema match and the style are all verified independently; no test of the map rendering on a phone after a real download has been written down |
