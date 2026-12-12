@@ -125,4 +125,128 @@ class RecordingLifecyclePolicyTest {
             )
             .isFalse()
     }
+
+    // ── AutoStartPolicy: power connections seen by one activity ──────────────────────────
+
+    private val window = AutoStartPolicy.SAME_CONNECTION_WINDOW_MS
+
+    @Test
+    fun `a cold launch already on power is not a connection`() {
+        val tracker = AutoStartPolicy.PowerConnectionTracker()
+        assertWithMessage("first battery reading, on power")
+            .that(tracker.onPowerState(onPower = true, nowElapsedMs = 0))
+            .isFalse()
+        // A connect broadcast from before this activity existed is the baseline, not news.
+        assertWithMessage("first transition reading, an old connect")
+            .that(tracker.onConnectTransition(connectedAtEpochMs = 1_000L, nowElapsedMs = 0))
+            .isFalse()
+        assertWithMessage("still on power")
+            .that(tracker.onPowerState(onPower = true, nowElapsedMs = 60_000))
+            .isFalse()
+    }
+
+    @Test
+    fun `a seen change from battery to power is a connection, once`() {
+        val tracker = AutoStartPolicy.PowerConnectionTracker()
+        tracker.onPowerState(onPower = false, nowElapsedMs = 0)
+        tracker.onConnectTransition(connectedAtEpochMs = null, nowElapsedMs = 0)
+        assertThat(tracker.onPowerState(onPower = true, nowElapsedMs = 100_000)).isTrue()
+        // The connect broadcast for the same plug-in, moments later, is not a second connection.
+        assertThat(tracker.onConnectTransition(connectedAtEpochMs = 5_000_000L, nowElapsedMs = 101_000)).isFalse()
+    }
+
+    @Test
+    fun `the connect broadcast alone is enough when the battery updates were merged away`() {
+        // A frozen background process gets queued battery updates merged into the newest, so an
+        // overnight off-then-on can arrive as "on" after "on". The connect broadcast survives.
+        val tracker = AutoStartPolicy.PowerConnectionTracker()
+        tracker.onPowerState(onPower = true, nowElapsedMs = 0)
+        tracker.onConnectTransition(connectedAtEpochMs = 1_000L, nowElapsedMs = 0)
+        assertThat(tracker.onPowerState(onPower = true, nowElapsedMs = 40_000_000)).isFalse()
+        assertThat(tracker.onConnectTransition(connectedAtEpochMs = 9_000_000L, nowElapsedMs = 40_000_100)).isTrue()
+        // ...and the same broadcast seen again is not news.
+        assertThat(tracker.onConnectTransition(connectedAtEpochMs = 9_000_000L, nowElapsedMs = 40_100_000)).isFalse()
+    }
+
+    @Test
+    fun `a disconnect, a consumed transition and an unknown plug state are never connections`() {
+        val tracker = AutoStartPolicy.PowerConnectionTracker()
+        tracker.onPowerState(onPower = false, nowElapsedMs = 0)
+        tracker.onConnectTransition(connectedAtEpochMs = null, nowElapsedMs = 0)
+        assertThat(tracker.onConnectTransition(connectedAtEpochMs = null, nowElapsedMs = 1_000)).isFalse()
+        assertThat(tracker.onPowerState(onPower = null, nowElapsedMs = 2_000)).isFalse()
+        // Unknown in between leaves "off" in place, so the connection after it is still seen.
+        assertThat(tracker.onPowerState(onPower = true, nowElapsedMs = 3_000)).isTrue()
+    }
+
+    @Test
+    fun `two real connections far enough apart both count`() {
+        val tracker = AutoStartPolicy.PowerConnectionTracker()
+        tracker.onPowerState(onPower = false, nowElapsedMs = 0)
+        assertThat(tracker.onPowerState(onPower = true, nowElapsedMs = 1_000)).isTrue()
+        tracker.onPowerState(onPower = false, nowElapsedMs = 2_000)
+        assertWithMessage("replugged inside the window: the same connection")
+            .that(tracker.onPowerState(onPower = true, nowElapsedMs = 1_000 + window - 1))
+            .isFalse()
+        tracker.onPowerState(onPower = false, nowElapsedMs = 1_000 + window + 1)
+        assertWithMessage("replugged after the window")
+            .that(tracker.onPowerState(onPower = true, nowElapsedMs = 1_000 + 2 * window))
+            .isTrue()
+    }
+
+    // ── AutoStartPolicy: the resume notification ─────────────────────────────────────────
+
+    @Test
+    fun `a resume is honoured only with the flag and a token the journal accepts`() {
+        val spent = mutableListOf<String?>()
+        val consume: (String?) -> Boolean = { token -> spent += token; token == "good" }
+
+        assertWithMessage("flag and valid token")
+            .that(AutoStartPolicy.isAuthorisedResume(resumeFlag = true, token = "good", consumeToken = consume))
+            .isTrue()
+        assertWithMessage("flag alone, as any app could send")
+            .that(AutoStartPolicy.isAuthorisedResume(resumeFlag = true, token = null, consumeToken = consume))
+            .isFalse()
+        assertWithMessage("flag and a guessed token")
+            .that(AutoStartPolicy.isAuthorisedResume(resumeFlag = true, token = "guess", consumeToken = consume))
+            .isFalse()
+        assertThat(spent).containsExactly("good", null, "guess").inOrder()
+
+        spent.clear()
+        assertWithMessage("an ordinary open never spends a token")
+            .that(AutoStartPolicy.isAuthorisedResume(resumeFlag = false, token = "good", consumeToken = consume))
+            .isFalse()
+        assertThat(spent).isEmpty()
+    }
+
+    @Test
+    fun `a resume token works once, so a replayed notification intent is an ordinary open`() {
+        // The journal's real contract, modelled: true once for the issued token, then cleared.
+        var issued: String? = "token-1"
+        val consume: (String?) -> Boolean = { token ->
+            (token != null && token == issued).also { if (it) issued = null }
+        }
+        assertThat(AutoStartPolicy.isAuthorisedResume(true, "token-1", consume)).isTrue()
+        assertThat(AutoStartPolicy.isAuthorisedResume(true, "token-1", consume)).isFalse()
+    }
+
+    @Test
+    fun `an unauthorised resume still falls under the stop latch like any open`() {
+        // The activity treats a failed resume as an ordinary open; an ordinary open after an
+        // explicit Stop does not record.
+        val resume = AutoStartPolicy.isAuthorisedResume(resumeFlag = true, token = "forged") { false }
+        assertThat(resume).isFalse()
+        assertThat(
+            AutoStartPolicy.shouldAutoStartOnOpen(setupComplete = true, autoStartEnabled = true, userStopped = true),
+        ).isFalse()
+    }
+
+    @Test
+    fun `only a stop with the screen still on re-arms auto-start`() {
+        // Another app or the home screen covered Roadguard: the driver left, and coming back counts.
+        assertThat(AutoStartPolicy.rearmsWhenStopped(screenInteractive = true)).isTrue()
+        // The screen went to sleep with Roadguard on top, over the lock screen: waking it is not a
+        // return, so a stop the power policy made is not undone by the next screen wake.
+        assertThat(AutoStartPolicy.rearmsWhenStopped(screenInteractive = false)).isFalse()
+    }
 }

@@ -87,6 +87,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -95,8 +96,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -199,8 +202,13 @@ class RecordingController(
     private val scope = CoroutineScope(scope.coroutineContext + dispatcher)
 
     private val recorderExecutor: Executor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "roadguard-recorder").apply { priority = Thread.NORM_PRIORITY + 1 }
+        Thread(runnable, "roadguard-recorder").apply { priority = Thread.NORM_PRIORITY + 1 }.also { recorderThread = it }
     }
+
+    /** The thread [recorderExecutor] delivers record events on; see [finalizeForCrash]. */
+    @Volatile
+    private var recorderThread: Thread? = null
+
     private val stateMutex = Mutex()
     private val thermalPolicy = ThermalPolicy()
     private val batterySafeGate = BatterySafeGate()
@@ -238,6 +246,9 @@ class RecordingController(
 
     private var lifecycleOwner: LifecycleOwner? = null
     private var overlayEffect: VideoOverlayEffect? = null
+
+    /** Written only on the serial dispatcher; volatile because [finalizeForCrash] reads it from any thread. */
+    @Volatile
     private var activeRecording: Recording? = null
     private var sequence: Long = 0L
     private var boundProfile: RecordingProfile? = null
@@ -375,19 +386,28 @@ class RecordingController(
         }
     }
 
+    /**
+     * Starts the collectors that drive the recorder, each supervised on its own: one that throws
+     * is logged and restarted ([runSupervised]) and its siblings carry on, where a plain parent job
+     * used to cancel all ten. All of them still run on the serial dispatcher, and cancelling
+     * [supervisionJob] still stops every one of them.
+     */
     private fun startSupervision() {
         supervisionJob?.cancel()
         supervisionJob = scope.launch {
-            launch { settingsRepository.settings.collect { onSettings(it) } }
-            launch { thermalSource.reading.collect { onThermalReading(it) } }
-            launch { powerMonitor.transitions.collect { onPowerTransition(it) } }
-            launch { powerMonitor.state.collect { onBatteryState(it) } }
-            launch { cameraSession.cameraError.collect { onCameraError(it) } }
-            launch { cameraSession.cameraOpen.collect { open -> if (open) onCameraReopened() } }
-            launch { locationEngine.state.collect { onLocationState(it) } }
-            launch { orientationTracker.surfaceRotation.collect { applyPreviewRotation(it) } }
-            launch { tickLoop() }
-            launch { watchdogLoop() }
+            supervisorScope {
+                fun supervised(name: String, block: suspend () -> Unit) = launch { runSupervised(name, block = block) }
+                supervised("settings") { settingsRepository.settings.collect { onSettings(it) } }
+                supervised("thermal") { thermalSource.reading.collect { onThermalReading(it) } }
+                supervised("power transition") { powerMonitor.transitions.collect { onPowerTransition(it) } }
+                supervised("battery") { powerMonitor.state.collect { onBatteryState(it) } }
+                supervised("camera error") { cameraSession.cameraError.collect { onCameraError(it) } }
+                supervised("camera open") { cameraSession.cameraOpen.collect { open -> if (open) onCameraReopened() } }
+                supervised("location") { locationEngine.state.collect { onLocationState(it) } }
+                supervised("rotation") { orientationTracker.surfaceRotation.collect { applyPreviewRotation(it) } }
+                supervised("tick") { tickLoop() }
+                supervised("watchdog") { watchdogLoop() }
+            }
         }
     }
 
@@ -427,6 +447,8 @@ class RecordingController(
     /** Protects the current and preceding footage at the user's request. */
     fun protectNow() {
         scope.launch {
+            // The driver saw something worth keeping: secure it as an impact would be.
+            closeSoonAfterEvent()
             val settings = lastSettings
             val result = protection.protect(
                 kind = EventKind.Manual,
@@ -483,6 +505,53 @@ class RecordingController(
                 }
             }
         }
+    }
+
+    /**
+     * The process is dying of an uncaught exception: close the current clip while there is still
+     * time, so it is playable rather than a file with no index. Called by [CrashFinalizer].
+     *
+     * Unlike [finalizeForShutdown] this cannot be an orderly stop. It may run on any thread --
+     * including a main thread that is already dead to everything else -- while the serial
+     * dispatcher is wedged or holding [stateMutex]. So it takes no lock, never suspends and never
+     * throws: it reads the active recording, tells it to stop, and waits up to [timeoutMs] for that
+     * clip's Finalize, which CameraX produces on its own threads. The file is then left for start-up
+     * reconciliation to adopt, exactly like any clip a stop closed.
+     *
+     * It changes exactly one piece of controller state, first: the session token, which is an
+     * atomic and safe to bump from any thread. Without that, the Finalize this stop produces looks
+     * like a clip that ended by itself, and [onFinalize] would start the next clip in a process that
+     * is about to die. With the token retired, [onFinalize] still does the clip's bookkeeping --
+     * indexing it and releasing its file claim -- and only skips starting a successor; and the
+     * `finalized` signal this waits on is completed by the record-event callback before any session
+     * check, so the wait below is released just as before.
+     *
+     * A segment caught in the instant between one clip closing and the next being stored has no
+     * recording to stop here; that clip, like one cut off by a native crash or a kill, is left to
+     * start-up reconciliation's handling of truncated files.
+     *
+     * @return true when a recording was stopped and its Finalize arrived in time.
+     */
+    fun finalizeForCrash(timeoutMs: Long): Boolean = try {
+        session.incrementAndGet()
+        val handle = activeSegment
+        val recording = activeRecording
+        if (recording == null) {
+            false
+        } else {
+            runCatching { recording.stop() }
+            // Finalize is delivered on the recorder thread. Waiting on that thread for it would
+            // only spend the whole timeout before the process dies anyway.
+            if (handle == null || Thread.currentThread() === recorderThread) {
+                false
+            } else {
+                val done = CountDownLatch(1)
+                handle.finalized.invokeOnCompletion { done.countDown() }
+                done.await(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            }
+        }
+    } catch (error: Throwable) {
+        false
     }
 
     // ── Start / stop ──────────────────────────────────────────────────────────────────────────
@@ -884,15 +953,40 @@ class RecordingController(
      *
      * @return true when the recorder accepted the segment.
      */
-    @SuppressLint("MissingPermission")
-    private suspend fun startSegment(token: Long): Boolean {
-        if (!isCurrent(token)) return false
+    private suspend fun startSegment(token: Long): Boolean =
+        when (val preparation = prepareSegment(token)) {
+            is SegmentPreparation.Ready -> launchSegment(preparation.segment)
+            is SegmentPreparation.Failed -> {
+                scheduleRecovery(token, preparation.failure)
+                false
+            }
+
+            SegmentPreparation.Abandoned -> false
+        }
+
+    /**
+     * Everything about the next segment that can suspend: its file, its index row, the rotation
+     * it will carry. Caller holds [stateMutex].
+     *
+     * Split from [launchSegment] so a rollover can do all of this while the closing clip is still
+     * recording, and stop it only once the next one is ready to go: the gap between two clips is
+     * then the recorder's own, not the recorder's plus a database write and two thread hops.
+     *
+     * Nothing here schedules recovery; the caller decides what a failure means where it is. A
+     * [SegmentPreparation.Ready] segment holds a file claim and usually an index row, and must
+     * either be launched or handed to [releasePrepared].
+     */
+    private suspend fun prepareSegment(token: Long): SegmentPreparation {
+        if (!isCurrent(token)) return SegmentPreparation.Abandoned
         val recorder = cameraSession.recorder
         if (boundProfile == null || recorder == null) {
-            scheduleRecovery(token, RecordingFailure.StartRejected)
-            return false
+            return SegmentPreparation.Failed(RecordingFailure.StartRejected)
         }
         val settings = lastSettings
+        // Taken while the clip before is still recording: a rollover prepares this one before it
+        // stops that one. So this start can be a little earlier than the previous clip's end. That
+        // is harmless -- the gallery and trips order clips by start, and overlap queries tolerate
+        // it -- but it is not a bug when two clips' times overlap by a moment.
         val startedAt = System.currentTimeMillis()
         val index = ++sequence
         val file = try {
@@ -901,8 +995,7 @@ class RecordingController(
             throw cancelled
         } catch (error: Throwable) {
             Log.e(TAG, "could not prepare a segment file", error)
-            scheduleRecovery(token, RecordingFailure.StorageUnavailable)
-            return false
+            return SegmentPreparation.Failed(RecordingFailure.StorageUnavailable)
         }
 
         val rotation = orientationTracker.surfaceRotation.value
@@ -910,8 +1003,7 @@ class RecordingController(
         val tripId = activeTripId
         val profile = boundProfile ?: run {
             storage.finishedWriting(file.name)
-            scheduleRecovery(token, RecordingFailure.StartRejected)
-            return false
+            return SegmentPreparation.Failed(RecordingFailure.StartRejected)
         }
         val location = locationEngine.state.value
         val row = SegmentEntity(
@@ -946,13 +1038,58 @@ class RecordingController(
         }
 
         // CameraX latches a recording's orientation hint when it starts, so this is the moment to
-        // apply a rotation that settled during the previous segment.
+        // apply a rotation that settled during the previous segment. It is the last step, so on a
+        // rollover the closing clip's burned-in overlay follows a new rotation for no more than
+        // the moments it takes to get back to the serial dispatcher and stop it.
         withContext(Dispatchers.Main) { cameraSession.updateVideoRotation(rotation) }
+        val prepared = PreparedSegment(
+            token = token,
+            index = index,
+            recorder = recorder,
+            settings = settings,
+            startedAtEpochMs = startedAt,
+            file = file,
+            row = row,
+            segmentId = segmentId,
+            tripId = tripId,
+            audio = audio,
+        )
         if (!isCurrent(token)) {
-            segmentId?.let(::dropRow)
-            storage.finishedWriting(file.name)
+            releasePrepared(prepared)
+            return SegmentPreparation.Abandoned
+        }
+        return SegmentPreparation.Ready(prepared)
+    }
+
+    /** Gives back what an unlaunched [PreparedSegment] holds: its file claim and its index row. */
+    private fun releasePrepared(prepared: PreparedSegment) {
+        // The row was indexed for a file that will now never be written; without this it sits in
+        // the gallery forever as a missing file.
+        prepared.segmentId?.let(::dropRow)
+        storage.finishedWriting(prepared.file.name)
+    }
+
+    /**
+     * Starts the recorder on a [prepared] segment. Caller holds [stateMutex].
+     *
+     * Never suspends: the session check at the top and the recorder start below are one step, so
+     * a stop can never slip in between and find a recording it did not know about. That is also
+     * what lets a rollover stop the closing clip immediately before calling this.
+     *
+     * @return true when the recorder accepted the segment.
+     */
+    @SuppressLint("MissingPermission")
+    private fun launchSegment(prepared: PreparedSegment): Boolean {
+        val token = prepared.token
+        if (!isCurrent(token)) {
+            releasePrepared(prepared)
             return false
         }
+        val settings = prepared.settings
+        val index = prepared.index
+        val file = prepared.file
+        val startedAt = prepared.startedAtEpochMs
+        val audio = prepared.audio
 
         // ---- No suspension from here to the end. ----
         val output = FileOutputOptions.Builder(file)
@@ -969,16 +1106,19 @@ class RecordingController(
         val handle = SegmentHandle(
             token = token,
             index = index,
-            segmentId = segmentId,
-            row = row,
+            segmentId = prepared.segmentId,
+            row = prepared.row,
             startedAtEpochMs = startedAt,
             file = file,
-            tripId = tripId,
-            targetMs = settings.segmentLength.seconds * 1_000L,
+            tripId = prepared.tripId,
+            // The plan as it is now, not when the segment was prepared: a cap that appeared in
+            // between belongs to this clip. The recorder's backstop above stays keyed to the
+            // setting, which a target is never longer than.
+            targetMs = SegmentTargets.forPlan(settings.segmentLength.seconds, effectivePlan().maxSegmentSeconds),
             startedAtElapsedMs = SystemClock.elapsedRealtime(),
         )
         val recording = try {
-            val pending = recorder.prepareRecording(context, output)
+            val pending = prepared.recorder.prepareRecording(context, output)
             if (audio) {
                 // A recorder that cannot capture audio must not cost the video.
                 runCatching { pending.withAudioEnabled() }
@@ -989,10 +1129,7 @@ class RecordingController(
         } catch (error: Throwable) {
             Log.e(TAG, "could not start segment $index", error)
             if (activeSegment === handle) activeSegment = null
-            // The row was indexed for a file that will now never be written; without this it
-            // sits in the gallery forever as a missing file.
-            segmentId?.let(::dropRow)
-            storage.finishedWriting(file.name)
+            releasePrepared(prepared)
             scheduleRecovery(token, RecordingFailure.StartRejected)
             return false
         }
@@ -1026,8 +1163,13 @@ class RecordingController(
     private fun onRecordEvent(handle: SegmentHandle, event: VideoRecordEvent) {
         when (event) {
             // The recording has actually begun: a queued start waits for the previous file to
-            // finalise, so the watchdog measures from here.
-            is VideoRecordEvent.Start -> handle.lastProgressAtMs = SystemClock.elapsedRealtime()
+            // finalise, so the watchdog measures from here, and with the shorter of its two
+            // thresholds (SegmentTargets.stallTimeoutMs).
+            is VideoRecordEvent.Start -> {
+                handle.lastProgressAtMs = SystemClock.elapsedRealtime()
+                handle.hasProducedFrames = true
+            }
+
             is VideoRecordEvent.Status -> onStatus(handle, event.recordingStats)
             is VideoRecordEvent.Finalize -> {
                 handle.finalized.complete(Unit)
@@ -1055,6 +1197,7 @@ class RecordingController(
         if (handle !== activeSegment) return
         val now = SystemClock.elapsedRealtime()
         handle.lastProgressAtMs = now
+        handle.hasProducedFrames = true
         val elapsedMs = stats.recordedDurationNanos / 1_000_000
         handle.recordedMs = elapsedMs
 
@@ -1096,42 +1239,133 @@ class RecordingController(
     /**
      * Rolls the segment over.
      *
-     * With nothing to reconfigure, the next recording is queued straight behind the one being
-     * stopped, which the recorder services the instant the previous file finalises. With a
-     * profile change pending, the closing file is given a moment to finish before the rebind,
-     * because a rebind stops everything bound to the camera.
+     * With nothing to reconfigure, the next segment's file, index row and rotation are prepared
+     * while the closing clip is still recording; only then is it stopped, and the next recording
+     * queued straight behind it with no suspension in between, which the recorder services the
+     * instant the previous file finalises. With a profile change pending, the closing file is
+     * given a moment to finish before the rebind, because a rebind stops everything bound to the
+     * camera.
+     *
+     * The clip this stops is no longer the active segment when its Finalize arrives, so however
+     * short an early close has made it, [onFinalize] never mistakes it for a recording that ended
+     * by itself.
      */
     private suspend fun rollOver(handle: SegmentHandle) {
         stateMutex.withLock {
             val token = handle.token
-            if (!isCurrent(token) || handle !== activeSegment || _state.value.status != RecorderStatus.Recording) {
-                return@withLock
-            }
             // Re-check with the flags as they are now: a pending change may have been withdrawn.
-            val decision = SegmentPlanner.decide(
-                elapsedMs = handle.recordedMs,
-                targetSegmentMs = handle.targetMs,
-                reconfigurationPending = pendingProfile != null,
-                storageCleanupRequired = storageCleanupRequired,
-                recorderErrorPending = false,
-            )
-            if (!decision.shouldRoll) {
-                handle.rolloverRequested = false
-                return@withLock
+            val decision = dueRollover(handle) ?: return@withLock
+            if (pendingProfile == null) {
+                val prepared = when (val preparation = prepareSegment(token)) {
+                    is SegmentPreparation.Ready -> preparation.segment
+                    is SegmentPreparation.Failed -> {
+                        // As before preparing came first: the clip is closed and recovery takes over.
+                        // Unless the session or the clip has moved on meanwhile -- then the stop, or
+                        // the clip's own Finalize, deals with what is left.
+                        if (isCurrent(token) && handle === activeSegment) {
+                            update { it.copy(status = RecorderStatus.RollingOver) }
+                            closeActiveRecording()
+                            scheduleRecovery(token, preparation.failure)
+                        }
+                        return@withLock
+                    }
+
+                    SegmentPreparation.Abandoned -> return@withLock
+                }
+                // Preparing suspended. A stop, or the clip finalising by itself, means this segment
+                // is not wanted after all: the stop tears down, the clip's own Finalize starts the
+                // next one. A reason withdrawn meanwhile does not call the roll off. It was due when
+                // checked, and a roll for any reason but the target needs MIN_SEGMENT_MS recorded,
+                // so going ahead costs one early boundary; backing out would leave the next clip's
+                // rotation applied to this clip's burned-in overlay for the rest of it.
+                if (!isCurrent(token) || handle !== activeSegment || _state.value.status != RecorderStatus.Recording) {
+                    releasePrepared(prepared)
+                    return@withLock
+                }
+                if (pendingProfile == null) {
+                    // ---- No suspension from the check above to the recorder start. ----
+                    Log.i(TAG, "rolling over: ${decision.reason?.label}")
+                    update { it.copy(status = RecorderStatus.RollingOver) }
+                    closeActiveRecording()
+                    launchSegment(prepared)
+                    return@withLock
+                }
+                // A profile change was queued while preparing. It is applied now, at this boundary,
+                // and the segment that follows is prepared against the new binding instead.
+                releasePrepared(prepared)
             }
             Log.i(TAG, "rolling over: ${decision.reason?.label}")
-            val next = pendingProfile
+            val next = pendingProfile ?: return@withLock
             update { it.copy(status = RecorderStatus.RollingOver) }
             closeActiveRecording()
-            if (next == null) {
-                startSegment(token)
-            } else {
-                pendingProfile = null
-                withTimeoutOrNull(REBIND_FINALIZE_WAIT_MS) { handle.finalized.await() }
-                Log.i(TAG, "applying queued profile ${next.label}")
-                establish(token, rebind = true, preferred = next)
-            }
+            pendingProfile = null
+            withTimeoutOrNull(REBIND_FINALIZE_WAIT_MS) { handle.finalized.await() }
+            Log.i(TAG, "applying queued profile ${next.label}")
+            establish(token, rebind = true, preferred = next)
         }
+    }
+
+    /**
+     * The rollover [handle] asked for, if it is still due; null when the session, the active
+     * segment or the status has moved on, or when every reason for it has been withdrawn -- in
+     * which case the segment is free to ask again. Caller holds [stateMutex].
+     */
+    private fun dueRollover(handle: SegmentHandle): RolloverDecision? {
+        if (!isCurrent(handle.token) || handle !== activeSegment || _state.value.status != RecorderStatus.Recording) {
+            return null
+        }
+        val decision = SegmentPlanner.decide(
+            elapsedMs = handle.recordedMs,
+            targetSegmentMs = handle.targetMs,
+            reconfigurationPending = pendingProfile != null,
+            storageCleanupRequired = storageCleanupRequired,
+            recorderErrorPending = false,
+        )
+        if (!decision.shouldRoll) {
+            handle.rolloverRequested = false
+            return null
+        }
+        return decision
+    }
+
+    /**
+     * Lowers the active segment's target to [targetMs], so it closes sooner. Never raises it: a
+     * longer target applies from the next segment. Serial dispatcher; the recorder's thread reads
+     * the target in [onStatus], which rolls the segment over once it is reached.
+     */
+    private fun shortenActiveSegment(targetMs: Long, why: String) {
+        val handle = activeSegment ?: return
+        if (targetMs >= handle.targetMs) return
+        handle.targetMs = targetMs
+        Log.i(TAG, "segment ${handle.index} now closes at ${targetMs / 1_000} s: $why")
+        update { if (it.segmentIndex == handle.index) it.copy(segmentTargetMs = targetMs) else it }
+    }
+
+    /** When an event last closed a clip early, on the elapsed-realtime clock. Serial dispatcher. */
+    private var lastEarlyCloseAtMs: Long? = null
+
+    /**
+     * An impact was accepted, or the driver protected by hand: close the clip that holds it soon,
+     * so the moment is on the disk and playable even if the phone does not survive what follows.
+     * See [SegmentTargets.afterEvent] for the rule and its cooldown.
+     */
+    private fun closeSoonAfterEvent() {
+        val handle = activeSegment ?: return
+        val now = SystemClock.elapsedRealtime()
+        val target = SegmentTargets.afterEvent(handle.targetMs, handle.recordedMs, lastEarlyCloseAtMs, now)
+        if (target >= handle.targetMs) return
+        lastEarlyCloseAtMs = now
+        shortenActiveSegment(target, "closing early to secure an event")
+    }
+
+    /**
+     * The effective plan changed: if it now caps clip length below the active segment's target,
+     * the cap applies to that segment at once rather than from the next one. Serial dispatcher.
+     */
+    private fun applyPlanCapToActiveSegment() {
+        val handle = activeSegment ?: return
+        val target = SegmentTargets.clampedToPlan(handle.targetMs, effectivePlan().maxSegmentSeconds)
+        shortenActiveSegment(target, "the thermal or power plan caps clip length")
     }
 
     /** A restarted recording has run cleanly long enough: the recovery episode is over. */
@@ -1497,7 +1731,8 @@ class RecordingController(
         val recoveringFor = SystemClock.elapsedRealtime() - since
         val reconnecting = _state.value.status == RecorderStatus.Recovering
         val overdue = reconnecting && RecoveryPolicy.isOverdue(recoveringFor)
-        val idle = reconnecting && !RecoveryPolicy.holdsWakeLock(recoveringFor)
+        val onExternalPower = powerMonitor.state.value.isOnExternalPower
+        val idle = reconnecting && !RecoveryPolicy.holdsWakeLock(recoveringFor, onExternalPower)
         val current = _state.value
         if (current.recoveryOverdue != overdue || current.recoveryIdle != idle) {
             update { it.copy(recoveryOverdue = overdue, recoveryIdle = idle) }
@@ -1531,17 +1766,19 @@ class RecordingController(
      * Catches the failure that reports nothing: a recording whose frames simply stop.
      *
      * CameraX reports progress with every encoded frame. If none has arrived for
-     * [STALL_TIMEOUT_MS] while the state says recording -- a wedged camera HAL, a queued start
-     * whose predecessor never finalised -- the recorder is stopped and rebuilt. Without this the
-     * notification would say "recording" for the rest of the drive while nothing was written.
+     * [SegmentTargets.stallTimeoutMs] while the state says recording -- a wedged camera HAL, a
+     * queued start whose predecessor never finalised -- the recorder is stopped and rebuilt.
+     * Without this the notification would say "recording" for the rest of the drive while nothing
+     * was written. The threshold is shorter once the recording has produced frames, because only
+     * before that is there a legitimate wait to allow for.
      */
     private suspend fun watchdogLoop() {
         while (currentCoroutineContext().isActive) {
-            delay(WATCHDOG_INTERVAL_MS)
+            delay(SegmentTargets.WATCHDOG_INTERVAL_MS)
             val handle = activeSegment ?: continue
             if (_state.value.status != RecorderStatus.Recording) continue
             val silentForMs = SystemClock.elapsedRealtime() - handle.lastProgressAtMs
-            if (silentForMs >= STALL_TIMEOUT_MS) onStall(handle, silentForMs)
+            if (silentForMs >= SegmentTargets.stallTimeoutMs(handle.hasProducedFrames)) onStall(handle, silentForMs)
         }
     }
 
@@ -1881,6 +2118,7 @@ class RecordingController(
         update { it.copy(thermalLevel = level) }
         locationEngine.setRecorderInterval(effectivePlan().locationIntervalMs)
         requeueProfileIfNeeded()
+        applyPlanCapToActiveSegment()
     }
 
     /**
@@ -1959,6 +2197,7 @@ class RecordingController(
         update { it.copy(batterySafe = on) }
         locationEngine.setRecorderInterval(effectivePlan().locationIntervalMs)
         requeueProfileIfNeeded()
+        applyPlanCapToActiveSegment()
     }
 
     private fun scheduleStop(seconds: Int) {
@@ -2037,6 +2276,10 @@ class RecordingController(
         brakeDetector.onSample(sample)
         val detected = impactDetector.onSample(sample) { motionContext() } ?: return
         if (!detected.accepted) return
+        // Before the protection is written, not after: the clip is shortened from what it has
+        // recorded at the moment of the impact. Protection claims it, and the clip that follows,
+        // by time overlap, so closing it early takes nothing out of the protected window.
+        closeSoonAfterEvent()
         scope.launch {
             val result = protection.protect(
                 kind = detected.kind,
@@ -2235,12 +2478,27 @@ class RecordingController(
         val startedAtEpochMs: Long,
         val file: File,
         val tripId: Long?,
-        val targetMs: Long,
+        targetMs: Long,
         startedAtElapsedMs: Long,
     ) {
         /** The index row, or null while indexing has failed; set late by [indexLate]. */
         @Volatile
         var segmentId: Long? = segmentId
+
+        /**
+         * How long this segment runs before it rolls over. Lowered, never raised, from the serial
+         * dispatcher ([shortenActiveSegment]) while the recorder's thread reads it in [onStatus].
+         */
+        @Volatile
+        var targetMs: Long = targetMs
+
+        /**
+         * Whether the recorder has reported a Start or a Status for this recording. Until it has,
+         * the segment may legitimately still be queued behind its predecessor's finalise, and the
+         * watchdog allows it longer ([SegmentTargets.stallTimeoutMs]).
+         */
+        @Volatile
+        var hasProducedFrames: Boolean = false
 
         /** Completed on the recorder's thread when the file has been finalised. */
         val finalized = CompletableDeferred<Unit>()
@@ -2265,6 +2523,36 @@ class RecordingController(
         var healthyReported: Boolean = false
     }
 
+    /**
+     * A segment whose file, index row and rotation are ready, but whose recording has not been
+     * started. Holds a claim on [file] and, when the insert went through, the row [segmentId]:
+     * it is either launched ([launchSegment]) or released ([releasePrepared]), never dropped.
+     */
+    private class PreparedSegment(
+        val token: Long,
+        val index: Long,
+        val recorder: androidx.camera.video.Recorder,
+        /** The settings the row was written from, so the recording matches its own index entry. */
+        val settings: Settings,
+        val startedAtEpochMs: Long,
+        val file: File,
+        val row: SegmentEntity,
+        val segmentId: Long?,
+        val tripId: Long?,
+        val audio: Boolean,
+    )
+
+    /** What [prepareSegment] produced. */
+    private sealed interface SegmentPreparation {
+        class Ready(val segment: PreparedSegment) : SegmentPreparation
+
+        /** Nothing is held; the caller decides whether this means recovery. */
+        class Failed(val failure: RecordingFailure) : SegmentPreparation
+
+        /** The session ended while preparing; whatever was claimed has been released. */
+        data object Abandoned : SegmentPreparation
+    }
+
     /** Storage assessment, republished for the UI. */
     val storageAssessment: StateFlow<StorageAssessment?> get() = storage.assessment
 
@@ -2287,16 +2575,6 @@ class RecordingController(
 
         /** How often per-segment progress reaches the UI; see [onStatus]. */
         const val STATUS_PUBLISH_INTERVAL_MS = 5_000L
-
-        /** How often the watchdog looks for a stalled recording. */
-        const val WATCHDOG_INTERVAL_MS = 5_000L
-
-        /**
-         * How long a recording may go without a single frame before it counts as stalled.
-         * Frames normally arrive thirty times a second; the longest legitimate pause is a
-         * segment's start waiting for its predecessor to finalise, well under this.
-         */
-        const val STALL_TIMEOUT_MS = 15_000L
 
         /** How long a stop waits for the closing file before unbinding the camera. */
         const val STOP_FINALIZE_TIMEOUT_MS = 4_000L

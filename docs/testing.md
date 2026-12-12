@@ -1,9 +1,9 @@
 # Testing
 
-> **The most important sentence in this document:** Roadguard has never been run on a physical
-> phone or on an Android emulator. No device was available during this work. Everything below is
-> either a test that genuinely executes on the JVM — and the counts and results are real — or a
-> manual procedure that somebody with hardware still has to perform.
+> **The most important sentence in this document:** Roadguard has been installed on real phones
+> and driven with many times, but no test log and no instrumented measurement from those drives
+> has been written down. Everything below is either a test that genuinely executes on the JVM —
+> and the counts and results are real — or a manual procedure whose result has not been recorded.
 >
 > Nothing has been claimed as tested that was not. §5 lists, explicitly, what is untested.
 
@@ -153,7 +153,7 @@ database or real hardware, and those paths are consequently unverified end to en
 
 | Path | Why it needs a device or emulator |
 | --- | --- |
-| `StorageReconciler` against files a real muxer wrote | its repairs run under Robolectric against hand-built MP4 structures (`StorageReconcilerTest`); real recordings, and a real card that is slow to mount, have not been tried |
+| `StorageReconciler` against files a real muxer wrote | its repairs run under Robolectric against hand-built MP4 structures (`StorageReconcilerTest`); against real recordings, and a real card that is slow to mount, it has no recorded test result |
 | `Mp4Inspector` against real files | needs files a real muxer wrote, including a genuinely truncated one |
 | Map download → install → render | needs the network, the filesystem and a GPU. The *verification* step is now unit tested (`PmtilesArchiveTest`); the download, install and render steps are not |
 | `RecordingController`'s segment loop, recovery and stall watchdog | needs a camera. The recovery schedule, the failure classification, the wake-lock rule and the notification wording are unit tested (`RecoveryPolicyTest`, `RecordingUiStateTest`, `RecordingNotificationContentTest`), and so is the ordering of Stop against Start (`RecordingControllerStopTest`) |
@@ -161,15 +161,16 @@ database or real hardware, and those paths are consequently unverified end to en
 | The foreground service surviving screen-off | needs a device; an emulator does not model vendor process-killing |
 | Opening or sharing a GPX track in another app | needs another app to receive it. The writer itself, the point filter and the renaming are unit tested (`GpxWriterTest`, `TrackPointFilterTest`) |
 | `TripRepository`, the reconciler's four trip steps, `StorageManager.pruneEmptyTrips` | need a real Room database and filesystem end to end; the rules they apply (`TripAssembler`, `TripNaming`, `PlaceRanking`) are unit tested |
-| Place lookup against the real archive on a phone | the reader and decoder are tested against a hand-built archive, and decoded the published archives during research over HTTP; nobody has run them on a device |
+| Place lookup against the real archive on a phone | the reader and decoder are tested against a hand-built archive, and decoded the published archives during research over HTTP; on a phone they have no recorded test result |
 
-### 5.2 Nothing was run on hardware or an emulator
+### 5.2 Real use, but no recorded measurements
 
-Not once. In particular, **none** of the following has been observed:
+Roadguard has been installed on real phones and driven with many times, so starting the app and
+recording a drive have been exercised in real use. What does not exist is a written record: no
+test log and no instrumented measurement. In particular, **none** of the following has a recorded
+observation or figure:
 
-* the app launching;
-* a single frame being recorded;
-* a segment rollover, or the size of its gap;
+* the size of the gap at a segment rollover;
 * the loop deleting an old segment;
 * an event being detected and footage protected;
 * the map rendering from the PMTiles archive;
@@ -183,25 +184,25 @@ Not once. In particular, **none** of the following has been observed:
 
 ### 5.3 No screenshots
 
-`docs/screenshots/` contains a procedure, not images. Fabricating a screenshot of an app that has
-never been run would be a straightforward lie about the product, so none exists. See
-`docs/screenshots/README.md`.
+`docs/screenshots/` contains a procedure, not images. None has yet been captured from a real phone
+and added, and fabricating one would be a straightforward lie about the product, so none exists.
+See `docs/screenshots/README.md`.
 
-### 5.4 Thermal figures are simulated, never measured
+### 5.4 Thermal figures are simulated; none has been recorded
 
 The thermal harness produces five named scenarios, and everything it produces is tagged
 `[simulated]` from the reading through the diagnostics screen to the exported report — where the
-report's first line says so in words. **No physical thermal validation was performed.**
+report's first line says so in words. **No physical thermal validation has been recorded.**
 `docs/thermal-management.md` §7 is the procedure for doing it.
 
-### 5.5 Event thresholds have no real drive data
+### 5.5 Event thresholds have no recorded drive data
 
 `SensorTraceTest`'s traces are synthetic — constructed from the physics the discriminators are
 designed around. They prove the classifier behaves as designed on inputs shaped like the ones it
 expects. They do not prove those shapes match a real car, a real cradle or a real collision.
 `docs/event-detection.md` §9 is the procedure.
 
-### 5.6 Parking thresholds have no real drive data either
+### 5.6 Parking thresholds have no recorded drive data either
 
 Every number in `ParkingTuning` — the 0.10 m/s² stillness line, the 0.12–2 m/s² band that counts
 as driving off, the 25° pose tolerance, the GNSS radius and speeds — is reasoned from sensor
@@ -213,10 +214,10 @@ the camera may reopen it from the background after half an hour parked (the rese
 keeps the accelerometer flowing once the phone has dropped into Doze. The Diagnostics *Parking*
 section shows the live evidence for tuning, and §6.11 below is the test plan.
 
-### 5.7 Location reminders have not been heard
+### 5.7 Location reminders have no recorded listening test
 
-The decision logic, persistence and lifecycle are tested on the JVM; nothing about the sound has
-been checked by a person or a device. Unverified: that the chime is pleasant and audible in a
+The decision logic, persistence and lifecycle are tested on the JVM; no check of the sound by a
+person or a device has been recorded. Unverified: that the chime is pleasant and audible in a
 car at a typical media volume; that `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` plays on vibrate and
 routes to a connected car as described; that audio focus is granted to a parked session's
 foreground service with the screen off on Android 15 and 16; that a chime scheduled with the

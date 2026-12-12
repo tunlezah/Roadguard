@@ -15,6 +15,7 @@ import io.github.tunlezah.roadguard.settings.LoopBudget
 import io.github.tunlezah.roadguard.settings.Settings
 import io.github.tunlezah.roadguard.settings.SettingsRepository
 import io.github.tunlezah.roadguard.storage.CleanupOutcome
+import io.github.tunlezah.roadguard.storage.QuarantinedFile
 import io.github.tunlezah.roadguard.storage.StorageAssessment
 import io.github.tunlezah.roadguard.storage.StorageVolumeOption
 import kotlinx.coroutines.Dispatchers
@@ -122,22 +123,25 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
      *
      * The assessment is re-measured first: cleanup deletes exactly what the assessment says needs
      * deleting, so acting on a stale one could delete footage that is no longer over budget.
+     *
+     * Quarantine can give files up anywhere along the way -- the measurement itself ages it out and
+     * trims it when the volume is short, and so does the cleanup -- so what quarantine lost is read
+     * from the folder before and after rather than from the cleanup alone, and the message says
+     * what was really deleted.
      */
     fun freeSpaceNow() = viewModelScope.launch {
         val budget = container.settings.value.loopBudgetBytes
         measured.update { it.copy(isBusy = true, action = null) }
+        val quarantineBefore = withContext(Dispatchers.IO) { runCatching { storage.quarantinedFiles() }.getOrDefault(emptyList()) }
         val assessment = runCatching { storage.refresh(budget) }.getOrNull()
         val outcome = assessment?.let { runCatching { storage.runCleanup(it) }.getOrNull() }
         runCatching { storage.refresh(budget) }
+        val quarantineAfter = withContext(Dispatchers.IO) { runCatching { storage.quarantinedFiles() }.getOrNull() }
         remeasure()
         measured.update {
             it.copy(
                 isBusy = false,
-                action = when {
-                    outcome == null -> StorageAction.MeasurementFailed
-                    outcome.filesDeleted == 0 -> StorageAction.NothingToClean
-                    else -> StorageAction.Cleaned(outcome)
-                },
+                action = freeSpaceAction(outcome, quarantineBefore, quarantineAfter),
             )
         }
     }
@@ -179,7 +183,26 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    /** Called once the screen has shown the outcome of a command. */
+    /**
+     * Deletes every file in quarantine, at explicit user request.
+     *
+     * The screen has already asked for the unlock and the confirmation; this only does the work
+     * and reports it, including files that would not delete, so the count shown afterwards is
+     * never a surprise.
+     */
+    fun deleteQuarantinedFiles() = viewModelScope.launch {
+        measured.update { it.copy(isBusy = true, action = null) }
+        val outcome = withContext(Dispatchers.IO) { runCatching { storage.deleteAllQuarantined() }.getOrNull() }
+        measureAll(container.settings.value.loopBudgetBytes)
+        post(
+            if (outcome == null || outcome.failed > 0) {
+                StorageAction.QuarantineDeleteFailed
+            } else {
+                StorageAction.QuarantineEmptied(outcome.filesDeleted, outcome.bytesFreed)
+            },
+        )
+    }
+
     /** Starts or resumes the offline map download for the selected region. */
     fun installMap() {
         container.mapRepository.refresh(container.settings.value.mapPackageId)
@@ -209,6 +232,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         post(StorageAction.Message(removed?.let { "${it.displayName} map removed" } ?: "Map removed"))
     }
 
+    /** Called once the screen has shown the outcome of a command. */
     fun clearAction() = measured.update { it.copy(action = null) }
 
     private suspend fun measureAll(requestedBudgetBytes: Long) {
@@ -220,12 +244,14 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun remeasure() {
         val fresh = withContext(Dispatchers.IO) {
-            val quarantined = storage.layout.quarantine.listFiles()?.filter { it.isFile }.orEmpty()
+            // Through the storage manager, so the timestamp markers kept beside some quarantined
+            // files are not counted as files held back.
+            val quarantined = runCatching { storage.quarantinedFiles() }.getOrDefault(emptyList())
             MeasuredStorage(
                 mapBytes = storage.mapBytes(),
                 volumes = storage.volumeOptions(),
                 quarantineFileCount = quarantined.size,
-                quarantineBytes = quarantined.sumOf { it.length() },
+                quarantineBytes = quarantined.sumOf { it.sizeBytes },
             )
         }
         measured.update { current -> fresh.copy(isBusy = current.isBusy, action = current.action) }
@@ -313,6 +339,37 @@ data class StorageUiState(
 }
 
 /**
+ * What "Free space now" reports, from what it actually deleted.
+ *
+ * Clips come from the cleanup's own count. Quarantined files are those listed in [quarantineBefore]
+ * and gone from [quarantineAfter], because quarantine can be trimmed by the measurement around the
+ * cleanup as well as by the cleanup itself; a file quarantined meanwhile is not in the first list,
+ * so it cannot be miscounted as freed. With no list afterwards (the folder could not be read)
+ * quarantine falls back to what the cleanup said it took.
+ *
+ * @param outcome the cleanup's result, or null when the volume could not be measured or cleaned.
+ */
+internal fun freeSpaceAction(
+    outcome: CleanupOutcome?,
+    quarantineBefore: List<QuarantinedFile>,
+    quarantineAfter: List<QuarantinedFile>?,
+): StorageAction {
+    if (outcome == null) return StorageAction.MeasurementFailed
+    val reported = if (quarantineAfter == null) {
+        outcome
+    } else {
+        val remaining = quarantineAfter.mapTo(HashSet()) { it.name }
+        val gone = quarantineBefore.filter { it.name !in remaining }
+        outcome.copy(quarantineFilesDeleted = gone.size, quarantineBytesFreed = gone.sumOf { it.sizeBytes })
+    }
+    return if (reported.filesDeleted == 0 && reported.quarantineFilesDeleted == 0) {
+        StorageAction.NothingToClean
+    } else {
+        StorageAction.Cleaned(reported)
+    }
+}
+
+/**
  * The outcome of a command, for the screen's confirmation message.
  *
  * Modelled rather than pre-formatted so the wording and the byte formatting stay in the UI layer,
@@ -326,6 +383,8 @@ sealed interface StorageAction {
     data class Deleted(val bytes: Long) : StorageAction
     data object DeleteFailed : StorageAction
     data object MeasurementFailed : StorageAction
+    data class QuarantineEmptied(val files: Int, val bytes: Long) : StorageAction
+    data object QuarantineDeleteFailed : StorageAction
 
     /** A one-off confirmation with nothing further to say about it. */
     data class Message(val text: String) : StorageAction

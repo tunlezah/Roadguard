@@ -2,10 +2,10 @@
 
 **There are no screenshots in this directory, and that is deliberate.**
 
-Roadguard has never been run on a physical device or an emulator — no device was available during
-this work. A screenshot is a claim about what the product looks like when it runs. Producing one
-by rendering mock-ups, compositing Compose previews, or generating an image would be a
-straightforward misrepresentation of an app that has not been seen running, so none exists.
+Roadguard has been installed on real phones and driven with, but no screenshot has yet been
+captured from one and added here. A screenshot is a claim about what the product looks like when
+it runs. Producing one by rendering mock-ups, compositing Compose previews, or generating an image
+would be a straightforward misrepresentation of the app, so none exists.
 
 The specification asks for screenshots and also forbids fabricating them. Where those two collide,
 the second wins.

@@ -64,6 +64,7 @@ class SettingsRepository(private val context: Context) {
         val NIGHT_ASSIST = stringPreferencesKey("night_assist")
         val RECORDING_ZOOM = floatPreferencesKey("recording_zoom")
         val MICROPHONE = booleanPreferencesKey("microphone")
+        val VIDEO_BITRATE = stringPreferencesKey("video_bitrate")
 
         val PREVIEW_ZOOM = stringPreferencesKey("preview_zoom")
         val MAP_VISIBLE = booleanPreferencesKey("map_visible")
@@ -72,6 +73,7 @@ class SettingsRepository(private val context: Context) {
         val ORIENTATION_MODE = stringPreferencesKey("orientation_mode")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val SCREEN_OFF_DIMMING = booleanPreferencesKey("screen_off_dimming")
+        val SCREEN_SAVER = stringPreferencesKey("screen_saver")
 
         val OVERLAY_DATE_TIME = booleanPreferencesKey("overlay_date_time")
         val OVERLAY_SPEED = booleanPreferencesKey("overlay_speed")
@@ -131,6 +133,8 @@ class SettingsRepository(private val context: Context) {
             nightAssist = enumOr(this[Keys.NIGHT_ASSIST], defaults.nightAssist),
             recordingZoom = this[Keys.RECORDING_ZOOM] ?: defaults.recordingZoom,
             microphoneEnabled = this[Keys.MICROPHONE] ?: defaults.microphoneEnabled,
+            bitrate = enumOrNull<BitrateSetting>(this[Keys.VIDEO_BITRATE])
+                ?: migratedBitrate(storedQuality = this[Keys.QUALITY]),
             previewZoom = enumOr(this[Keys.PREVIEW_ZOOM], defaults.previewZoom),
             mapVisible = this[Keys.MAP_VISIBLE] ?: defaults.mapVisible,
             theme = enumOr(this[Keys.THEME], defaults.theme),
@@ -138,6 +142,8 @@ class SettingsRepository(private val context: Context) {
             orientationMode = enumOr(this[Keys.ORIENTATION_MODE], defaults.orientationMode),
             keepScreenOn = this[Keys.KEEP_SCREEN_ON] ?: defaults.keepScreenOn,
             screenOffDimming = this[Keys.SCREEN_OFF_DIMMING] ?: defaults.screenOffDimming,
+            screenSaver = enumOrNull<ScreenSaverSetting>(this[Keys.SCREEN_SAVER])
+                ?: migratedScreenSaver(storedSetupComplete = this[Keys.SETUP_COMPLETE]),
             overlayDateTime = this[Keys.OVERLAY_DATE_TIME] ?: defaults.overlayDateTime,
             overlaySpeed = this[Keys.OVERLAY_SPEED] ?: defaults.overlaySpeed,
             overlayCoordinates = this[Keys.OVERLAY_COORDINATES] ?: defaults.overlayCoordinates,
@@ -184,6 +190,7 @@ class SettingsRepository(private val context: Context) {
         preferences[Keys.NIGHT_ASSIST] = nightAssist.name
         preferences[Keys.RECORDING_ZOOM] = recordingZoom
         preferences[Keys.MICROPHONE] = microphoneEnabled
+        preferences[Keys.VIDEO_BITRATE] = bitrate.name
         preferences[Keys.PREVIEW_ZOOM] = previewZoom.name
         preferences[Keys.MAP_VISIBLE] = mapVisible
         preferences[Keys.THEME] = theme.name
@@ -191,6 +198,7 @@ class SettingsRepository(private val context: Context) {
         preferences[Keys.ORIENTATION_MODE] = orientationMode.name
         preferences[Keys.KEEP_SCREEN_ON] = keepScreenOn
         preferences[Keys.SCREEN_OFF_DIMMING] = screenOffDimming
+        preferences[Keys.SCREEN_SAVER] = screenSaver.name
         preferences[Keys.OVERLAY_DATE_TIME] = overlayDateTime
         preferences[Keys.OVERLAY_SPEED] = overlaySpeed
         preferences[Keys.OVERLAY_COORDINATES] = overlayCoordinates
@@ -244,6 +252,43 @@ class SettingsRepository(private val context: Context) {
             else -> null
         }
 
+        /*
+         * ### Settings added after a phone already had Roadguard on it
+         *
+         * Every write stores every key, so an install that has ever saved a setting holds a value
+         * for each setting that existed at the time -- and a value equal to the old default cannot
+         * be told apart from one the driver chose. Two things follow. The default of an existing
+         * setting is never changed, because doing so would only reach fresh installs and would
+         * make two phones on the same build behave differently for no visible reason. And a *new*
+         * setting, which has no stored value on an existing install, takes its value there from
+         * one of the functions below rather than from the new-install default, so that an update
+         * never changes how a phone that was already set up behaves.
+         */
+
+        /**
+         * The bitrate setting for an install that has never stored one.
+         *
+         * A driver who left quality on `Auto` asked Roadguard to decide, so they get
+         * [BitrateSetting.Balanced] like a fresh install. A driver who picked a resolution by
+         * hand did so when the phone's own bitrate was the only one there was, so they keep it.
+         */
+        fun migratedBitrate(storedQuality: String?): BitrateSetting =
+            if (storedQuality == null || storedQuality == QualitySetting.Auto.name) {
+                BitrateSetting.Balanced
+            } else {
+                BitrateSetting.DeviceDefault
+            }
+
+        /**
+         * The screen-saver setting for an install that has never stored one.
+         *
+         * A phone that has been through setup has been driven with the screen staying bright, so
+         * it stays that way until the driver chooses otherwise. Only a fresh install starts with
+         * [ScreenSaverSetting.Dim].
+         */
+        fun migratedScreenSaver(storedSetupComplete: Boolean?): ScreenSaverSetting =
+            if (storedSetupComplete == true) ScreenSaverSetting.Off else ScreenSaverSetting.Dim
+
         /**
          * Clamps every numeric setting into a range the rest of the app can rely on.
          *
@@ -280,4 +325,8 @@ class SettingsRepository(private val context: Context) {
 }
 
 private inline fun <reified T : Enum<T>> enumOr(stored: String?, fallback: T): T =
-    stored?.let { name -> enumValues<T>().firstOrNull { it.name == name } } ?: fallback
+    enumOrNull<T>(stored) ?: fallback
+
+/** The stored enum, or null when nothing is stored or the name is not one this build knows. */
+private inline fun <reified T : Enum<T>> enumOrNull(stored: String?): T? =
+    stored?.let { name -> enumValues<T>().firstOrNull { it.name == name } }

@@ -18,6 +18,7 @@ import io.github.tunlezah.roadguard.map.OfflinePlaceLookup
 import io.github.tunlezah.roadguard.map.PlaceLookup
 import io.github.tunlezah.roadguard.overlay.OverlayComposer
 import io.github.tunlezah.roadguard.power.PowerMonitor
+import io.github.tunlezah.roadguard.power.PowerPolicy
 import io.github.tunlezah.roadguard.recording.RecordingController
 import io.github.tunlezah.roadguard.recording.SessionJournal
 import io.github.tunlezah.roadguard.reminder.AudioTrackChimeOutputs
@@ -43,6 +44,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -83,8 +87,10 @@ class RoadguardContainer(private val appContext: Context) {
     )
 
     /**
-     * Completed once start-up reconciliation has finished (or failed). The recorder waits for it,
-     * bounded, before writing its first segment: see [RecordingController].
+     * Completed once the first phase of start-up reconciliation -- the index repair, which copies
+     * nothing -- has finished (or failed). The recorder waits for it, bounded, before writing its
+     * first segment: see [RecordingController]. Salvaging truncated clips is the second phase and
+     * runs after this is completed, so it never holds the recorder up.
      */
     private val startupRepair = CompletableDeferred<Unit>()
 
@@ -210,7 +216,7 @@ class RoadguardContainer(private val appContext: Context) {
         thermalSource = source
     }
 
-    val recordingController: RecordingController by lazy {
+    private val recordingControllerHolder = lazy {
         RecordingController(
             context = appContext,
             scope = applicationScope,
@@ -231,8 +237,26 @@ class RoadguardContainer(private val appContext: Context) {
             weatherState = weatherRepository.state,
             journal = sessionJournal,
             awaitStartupRepair = { withTimeoutOrNull(STARTUP_REPAIR_WAIT_MS) { startupRepair.await() } },
-        )
+        ).also { controller ->
+            // Heat and battery-safe mode both make a weather fetch cheaper to postpone than to do.
+            // Wired here, beside the controller that owns the plan, because weather cannot
+            // depend on the recorder: the recorder already reads weather for its overlay.
+            applicationScope.launch {
+                combine(
+                    controller.thermalPlan,
+                    controller.state.map { it.batterySafe }.distinctUntilChanged(),
+                ) { plan, batterySafe -> PowerPolicy.restrain(plan, batterySafe).weatherRefreshMinutes }
+                    .distinctUntilChanged()
+                    .collect { minutes -> weatherRepository.setRefreshInterval(minutes) }
+            }
+        }
     }
+
+    val recordingController: RecordingController by recordingControllerHolder
+
+    /** The recording controller if something has already created it; never creates it. For the crash finaliser. */
+    val existingRecordingController: RecordingController?
+        get() = if (recordingControllerHolder.isInitialized()) recordingControllerHolder.value else null
 
     /** The places where a location reminder plays; on-device only, like everything else here. */
     val reminderLocations: ReminderLocationRepository by lazy {
@@ -297,16 +321,24 @@ class RoadguardContainer(private val appContext: Context) {
         // foreground service may be promoted -- without keeping a service alive between drives just
         // to listen. MainActivity acts on the connection; the recorder observes it while attached.
         powerMonitor.start()
+        io.github.tunlezah.roadguard.recording.PowerStartPrompter.startFor(appContext, this)
         applicationScope.launch {
+            // From the persisted settings below; phase two runs only once they have been read.
+            var loopBudgetBytes = 0L
+            var phaseOne: ReconcileReport? = null
             try {
                 // Wait for the settings actually persisted on disk. The hot [settings] StateFlow
                 // reports the compiled-in defaults until DataStore's first read lands, and those
                 // defaults say "internal storage": reconciling against the wrong volume would treat
                 // every file on the chosen one as gone and drop its index rows.
                 val loaded = settingsRepository.settings.first()
+                loopBudgetBytes = loaded.loopBudgetBytes
                 storageManager.useVolume(loaded.storageVolumeId)
+                // Phase one: the index only. Clips that need salvaging are quarantined and left
+                // for phase two, which copies whole files and must not hold up the recorder.
                 runCatching { storageReconciler.reconcile(sessionStartedAtEpochMs = processStartedAtEpochMs) }
                     .onSuccess { report ->
+                        phaseOne = report
                         lastReconcileReport = report
                         lastReconcileAtEpochMs = System.currentTimeMillis()
                     }
@@ -325,6 +357,28 @@ class RoadguardContainer(private val appContext: Context) {
                 // Whatever happened, the recorder must not wait for this any longer.
                 startupRepair.complete(Unit)
             }
+
+            // Phase two: salvage, with the recorder already free to start. Diagnostics shows the
+            // phase-one report (salvages "pending") until this replaces it with the final one.
+            val report = phaseOne ?: return@launch
+            if (report.salvagePending == 0) return@launch
+            runCatching { storageReconciler.salvagePending() }
+                .onSuccess { final ->
+                    if (final != null) {
+                        lastReconcileReport = final
+                        lastReconcileAtEpochMs = System.currentTimeMillis()
+                    }
+                }
+                .onFailure { failure ->
+                    Log.e(TAG, "start-up salvage failed", failure)
+                    lastReconcileReport = report.copy(
+                        notes = report.notes + "the salvage pass failed before it finished: " +
+                            (failure.message ?: failure.javaClass.simpleName),
+                    )
+                    lastReconcileAtEpochMs = System.currentTimeMillis()
+                }
+            // Every pending clip was salvaged or lost its row: the loop's figures have changed.
+            runCatching { storageManager.refresh(loopBudgetBytes) }
         }
     }
 
@@ -333,9 +387,14 @@ class RoadguardContainer(private val appContext: Context) {
 
         /**
          * The longest the recorder waits for start-up reconciliation before its first segment.
-         * Reconciliation normally takes well under a second; the bound is there so a pathological
-         * volume can delay recording, never prevent it. If it is ever hit, the reconciler still
-         * leaves this run's files alone ([StorageManager.isFromThisProcess]).
+         *
+         * The recorder waits only for phase one, [StorageReconciler.reconcile], which repairs the
+         * index and copies nothing; it normally takes well under a second. Salvaging clips that
+         * lost their index copies whole files, so it is phase two,
+         * [StorageReconciler.salvagePending], run after the recorder has been released. The bound
+         * is there so a pathological volume can delay recording, never prevent it. If it is ever
+         * hit, the reconciler still leaves this run's files alone
+         * ([StorageManager.isFromThisProcess]).
          */
         const val STARTUP_REPAIR_WAIT_MS = 10_000L
 

@@ -1,8 +1,11 @@
 package io.github.tunlezah.roadguard.location
 
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -49,6 +52,13 @@ class GpxWriter(
     /** Points appended through this writer; a reopened file's earlier points are not counted. */
     val points: Int get() = pointCount
 
+    /**
+     * True when [open] found an existing file without its closing tags and cut it back to the last
+     * whole track point. For the caller's log; the file is valid again either way.
+     */
+    var repairedOnOpen: Boolean = false
+        private set
+
     /** Creates the file with an empty track, or reopens an existing one for appending. */
     @Throws(IOException::class)
     fun open(trackName: String) {
@@ -61,12 +71,48 @@ class GpxWriter(
             raf.write(header(trackName).toByteArray())
             raf.write(FOOTER.toByteArray())
             raf.fd.sync()
-        } else {
-            // Reopening an existing track: position just before the closing tags.
+        } else if (endsWithFooter(raf)) {
+            // Reopening an intact track: position just before the closing tags.
             val trailer = FOOTER.toByteArray()
-            if (raf.length() >= trailer.size) raf.seek(raf.length() - trailer.size)
+            raf.seek(raf.length() - trailer.size)
+        } else {
+            repairedOnOpen = true
+            repair(raf, trackName)
         }
         lastSyncAt = clock()
+    }
+
+    /**
+     * Makes a track that lost its ending valid again, keeping every whole point.
+     *
+     * The file ends with the closing tags at every moment the writer leaves it, so a file that
+     * does not was cut off in the middle of an append: by a power loss, or by a kill between the
+     * page cache and the disk. What follows the last whole point can be half a point, half the
+     * closing tags, or the zero bytes a filesystem leaves when it extended the file and never
+     * wrote the data. Appending after any of that would bury the garbage in the middle of the
+     * document and leave a file no GPX reader opens. So the file is cut back to the end of the
+     * last complete `</trkpt>` -- or, with no point at all, to the opening of the track segment --
+     * and the closing tags are written again. A file without even that is not a track this
+     * writer can continue, and starts again empty.
+     */
+    private fun repair(raf: RandomAccessFile, trackName: String) {
+        val lastPoint = lastIndexOf(raf, POINT_END)
+        val cut = if (lastPoint >= 0) {
+            lastPoint + POINT_END.size
+        } else {
+            val segment = lastIndexOf(raf, SEGMENT_START)
+            if (segment >= 0) segment + SEGMENT_START.size else -1L
+        }
+        if (cut < 0) {
+            raf.setLength(0)
+            raf.seek(0)
+            raf.write(header(trackName).toByteArray())
+        } else {
+            raf.setLength(cut)
+            raf.seek(cut)
+        }
+        raf.write(FOOTER.toByteArray())
+        raf.fd.sync()
     }
 
     /**
@@ -160,6 +206,58 @@ class GpxWriter(
         /** Kept as a constant because [append] seeks back over exactly this many bytes. */
         const val FOOTER = "    </trkseg>\n  </trk>\n</gpx>\n"
 
+        /** The end of a whole track point as [point] writes it; a repair cuts back to here. */
+        private val POINT_END = "</trkpt>\n".toByteArray()
+
+        /** The end of the segment's opening tag; a repair of a track with no points cuts to here. */
+        private val SEGMENT_START = "<trkseg>\n".toByteArray()
+
+        private const val SEARCH_CHUNK = 64 * 1024
+
+        private fun endsWithFooter(raf: RandomAccessFile): Boolean {
+            val trailer = FOOTER.toByteArray()
+            if (raf.length() < trailer.size) return false
+            val tail = ByteArray(trailer.size)
+            raf.seek(raf.length() - trailer.size)
+            raf.readFully(tail)
+            return tail.contentEquals(trailer)
+        }
+
+        /**
+         * Offset of the last occurrence of [pattern] in the file, or -1.
+         *
+         * Reads backwards a chunk at a time, overlapping by the pattern's length so a match across
+         * a chunk boundary is still found: the last point is near the end, so this normally reads
+         * one chunk, and a long track is never loaded whole.
+         */
+        private fun lastIndexOf(raf: RandomAccessFile, pattern: ByteArray): Long {
+            val length = raf.length()
+            if (length < pattern.size) return -1L
+            val buffer = ByteArray(SEARCH_CHUNK + pattern.size - 1)
+            var end = length
+            while (end >= pattern.size) {
+                val start = (end - buffer.size).coerceAtLeast(0L)
+                val count = (end - start).toInt()
+                raf.seek(start)
+                raf.readFully(buffer, 0, count)
+                var i = count - pattern.size
+                while (i >= 0) {
+                    var matches = true
+                    for (j in pattern.indices) {
+                        if (buffer[i + j] != pattern[j]) {
+                            matches = false
+                            break
+                        }
+                    }
+                    if (matches) return start + i
+                    i--
+                }
+                if (start == 0L) break
+                end = start + pattern.size - 1
+            }
+            return -1L
+        }
+
         private val NAME_LINE = Regex("""(?m)^([ \t]*)<name>.*?</name>$""")
 
         /**
@@ -170,6 +268,11 @@ class GpxWriter(
          * are rewritten through a temporary file and an atomic rename, so a crash mid-rewrite
          * leaves the old file rather than half of the new one. Track points carry no `<name>`, so
          * the pattern cannot touch them.
+         *
+         * The rename is only atomic for what has reached the disk. The temporary file is synced
+         * before the rename, or a power loss soon after could leave the track's name pointing at
+         * a file whose data never left the page cache -- an empty track in place of a whole
+         * drive. The directory is synced after it, so the rename itself survives too.
          */
         fun rename(file: File, trackName: String): Boolean = runCatching {
             if (!file.isFile) return false
@@ -177,8 +280,14 @@ class GpxWriter(
             val replaced = NAME_LINE.replace(text) { match -> "${match.groupValues[1]}<name>${escape(trackName)}</name>" }
             if (replaced == text) return true
             val temp = File(file.parentFile, file.name + ".tmp")
-            temp.writeText(replaced)
-            if (temp.renameTo(file)) return true
+            FileOutputStream(temp).use { out ->
+                out.write(replaced.toByteArray())
+                out.fd.sync()
+            }
+            if (temp.renameTo(file)) {
+                file.parentFile?.let(::syncDirectory)
+                return true
+            }
             file.writeText(replaced)
             temp.delete()
             true
@@ -217,6 +326,14 @@ class GpxWriter(
             val step = all.size.toDouble() / maxPoints
             List(maxPoints) { i -> all[(i * step).toInt().coerceAtMost(all.size - 1)] }
         }.getOrDefault(emptyList())
+
+        /**
+         * Flushes a directory's entries, so a rename inside it is on the disk. Best effort: not
+         * every filesystem lets a directory be opened for this, and the rename has happened anyway.
+         */
+        private fun syncDirectory(dir: File) {
+            runCatching { FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) } }
+        }
 
         private val TRACK_POINT = Regex("""<trkpt lat="(-?[0-9.]+)" lon="(-?[0-9.]+)">""")
 

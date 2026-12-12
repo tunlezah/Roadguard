@@ -180,13 +180,13 @@ class RecordingNotificationContentTest {
     private val match = ReminderMatch(home, distanceMetres = 20.0, fix = ReminderFix(-35.28, 149.13, 6f, 0L))
 
     @Test
-    fun `parked at a reminder place names it and offers to silence the reminder`() {
+    fun `parked at a reminder place says so and offers to silence the reminder`() {
         val content = RecordingNotifications.contentFor(
             RecordingUiState(status = RecorderStatus.Parked),
             storageSummary = null,
             reminder = ReminderStatus.Reminding(match, lastChimeAtMs = 0L),
         )
-        assertThat(content.text).contains("Parked at Home")
+        assertThat(content.text).contains(RecordingNotifications.PUBLIC_PLACE_PHRASE)
         assertThat(content.actions).isEqualTo(Actions.RecordStopAndSilence)
         // Still the parked notification: record and stop are both still there.
         assertThat(content.title).isEqualTo(content(RecordingUiState(status = RecorderStatus.Parked)).title)
@@ -217,5 +217,38 @@ class RecordingNotificationContentTest {
         val recording = RecordingUiState(status = RecorderStatus.Recording, profile = profile())
         val withStale = RecordingNotifications.contentFor(recording, null, ReminderStatus.Reminding(match, 0L))
         assertThat(withStale).isEqualTo(content(recording))
+    }
+
+    // ── Lock screen ───────────────────────────────────────────────────────────────────
+
+    @Test
+    fun `the notification never names the reminder place, in any state`() {
+        // Android shows a private notification's full text on the lock screen unless the user has
+        // chosen to hide sensitive content, so there is no "private version" that may name it.
+        val statuses = listOf(
+            ReminderStatus.Reminding(match, lastChimeAtMs = 0L),
+            ReminderStatus.Silenced(match),
+            ReminderStatus.Idle(ReminderIdleReason.NotAtAPlace),
+        )
+        for (status in RecorderStatus.entries) {
+            for (reminder in statuses) {
+                val content = RecordingNotifications.contentFor(
+                    RecordingUiState(status = status, profile = profile()),
+                    "1 MB of 2 MB",
+                    reminder,
+                )
+                val label = "$status / $reminder"
+                assertWithMessage(label).that(content.text).doesNotContain(home.name)
+                assertWithMessage(label).that(content.title).doesNotContain(home.name)
+            }
+        }
+    }
+
+    @Test
+    fun `a parked reminder uses the generic wording and keeps the rest of the text`() {
+        val parked = RecordingUiState(status = RecorderStatus.Parked)
+        val content = RecordingNotifications.contentFor(parked, "1 MB of 2 MB", ReminderStatus.Reminding(match, 0L))
+        assertThat(content.text).contains(RecordingNotifications.PUBLIC_PLACE_PHRASE)
+        assertThat(content.text).contains("1 MB of 2 MB")
     }
 }

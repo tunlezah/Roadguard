@@ -42,14 +42,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val state: StateFlow<MainUiState> = combine(
         container.settings,
-        combine(container.recordingController.state, container.locationReminders.status) { recording, reminder ->
-            recording to reminder
+        combine(
+            container.recordingController.state,
+            container.locationReminders.status,
+            container.recordingController.thermalPlan,
+        ) { recording, reminder, thermalPlan ->
+            Triple(recording, reminder, thermalPlan)
         },
         container.locationEngine.state,
         combine(container.mapRepository.installState, container.mapRepository.activeMap) { install, active -> install to active },
         container.weatherRepository.state,
     ) { settings, recorder, location, map, weather ->
-        val (recording, reminder) = recorder
+        val (recording, reminder, thermalPlan) = recorder
         MainUiState(
             settings = settings,
             recording = recording,
@@ -60,6 +64,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             weather = weather,
             storage = container.storageManager.assessment.value,
             thermalLevel = recording.thermalLevel,
+            thermalWarning = thermalPlan.userMessage?.takeIf { thermalPlan.warnUser },
         )
     }.stateIn(
         scope = viewModelScope,
@@ -126,6 +131,12 @@ data class MainUiState(
     ),
     val storage: StorageAssessment? = null,
     val thermalLevel: ThermalLevel = ThermalLevel.Normal,
+    /**
+     * What the thermal plan wants the driver told, or null when it asks for silence. The status
+     * chip says *that* the phone is hot; this says what Roadguard has given up because of it, so
+     * a frozen map or a softer picture is not taken for a fault.
+     */
+    val thermalWarning: String? = null,
 ) {
     /** True when the map pane should be shown at all. */
     val showMap: Boolean get() = settings.mapVisible

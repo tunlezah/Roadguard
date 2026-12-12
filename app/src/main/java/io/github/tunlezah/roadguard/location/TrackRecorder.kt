@@ -53,6 +53,10 @@ class TrackRecorder(private val dispatcher: CoroutineDispatcher = Dispatchers.IO
                     GpxWriter(target, syncIntervalMs = SYNC_INTERVAL_MS).also { it.open(trackName) }
                 }.onFailure { Log.w(TAG, "could not open track ${target.name}", it) }.getOrNull()
                 if (opened == null) return@withLock false
+                // A continued track that had lost its ending was cut back to its last whole point.
+                // The points kept are still counted from the trip row, which can be a few ahead of
+                // the file; that figure is a summary, and the file is what a reader opens.
+                if (opened.repairedOnOpen) Log.w(TAG, "track ${target.name} was cut off; resumed after its last whole point")
                 writer = opened
                 file = target
                 filter = TrackPointFilter()

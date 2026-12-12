@@ -57,9 +57,9 @@ data class Movement(val cue: MovementCue, val atMs: Long, val value: Double) {
  *
  * ### Honesty about the numbers
  *
- * None of these has been measured in a car; Roadguard has never run on a device (see
- * `docs/testing.md`). Each is reasoned from sensor physics -- a phone accelerometer's own noise is a
- * few hundredths of a m/s^2, a car on the move shakes a cradled phone by tenths, a person walking
+ * These are reasoned, not instrumented: there is no recorded accelerometer trace from a car behind
+ * any of them. Each is reasoned from sensor physics -- a phone accelerometer's own noise is a few
+ * hundredths of a m/s^2, a car on the move shakes a cradled phone by tenths, a person walking
  * shakes it by whole m/s^2 -- and from how consumer GNSS behaves when parked. They are gathered
  * here, as [io.github.tunlezah.roadguard.event.ImpactDetector.Tuning] gathers its own, so that real
  * traces can replace them wholesale.
@@ -131,9 +131,16 @@ data class ParkingTuning(
     /** A mount does not turn by more than this between windows; a hand does. */
     val drivingTurnDegrees: Float = 6f,
 
-    /** Driving is [drivingActiveWindows] such windows among the last [drivingWindows]. */
-    val drivingWindows: Int = 8,
-    val drivingActiveWindows: Int = 5,
+    /**
+     * Driving is [drivingActiveWindows] such windows among the last [drivingWindows]: three seconds
+     * of the last five. It used to be five of eight, so a car that had pulled away went at least
+     * five seconds before the camera was even asked to restart -- the seconds in which a scrape
+     * leaving a car park happens. Three in five is still more than a door, a gust or a passing
+     * truck produces, and the pose test, the vibration band and the turn limit, which are what keep
+     * a phone in a pocket from counting, are unchanged.
+     */
+    val drivingWindows: Int = 5,
+    val drivingActiveWindows: Int = 3,
 
     /** Filtered speed at or above this, in m/s (about 18 km/h), on [drivingFixes] consecutive fixes. */
     val drivingSpeed: Float = 5.0f,

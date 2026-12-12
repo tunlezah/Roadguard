@@ -2,6 +2,7 @@ package io.github.tunlezah.roadguard
 
 import android.app.Application
 import io.github.tunlezah.roadguard.core.RoadguardContainer
+import io.github.tunlezah.roadguard.recording.CrashFinalizer
 
 /**
  * Roadguard's application object.
@@ -16,10 +17,18 @@ import io.github.tunlezah.roadguard.core.RoadguardContainer
  */
 class RoadguardApplication : Application() {
 
-    val container: RoadguardContainer by lazy { RoadguardContainer(this) }
+    private val containerHolder = lazy { RoadguardContainer(this) }
+
+    val container: RoadguardContainer by containerHolder
 
     override fun onCreate() {
         super.onCreate()
+        // First, so a crash anywhere later -- start-up included -- still closes the clip being
+        // recorded. The provider only looks: a process that is dying must not build the container
+        // or the recorder just to find there was nothing to close.
+        CrashFinalizer.install {
+            if (containerHolder.isInitialized()) container.existingRecordingController else null
+        }
         container.onApplicationCreate()
     }
 }

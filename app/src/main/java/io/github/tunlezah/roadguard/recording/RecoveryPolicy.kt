@@ -65,9 +65,14 @@ enum class RecordingFailure(
  *
  * ### Not a battery drain
  *
- * Recovery keeps the CPU awake only for [WAKE_LOCK_BUDGET_MS]. After that it still retries, and
- * still reacts at once when the camera reopens, but only while something else has the phone
- * awake -- a long outage must not become a long wake lock.
+ * On battery, recovery keeps the CPU awake only for [WAKE_LOCK_BUDGET_MS]. After that it still
+ * retries, and still reacts at once when the camera reopens, but only while something else has the
+ * phone awake -- a long outage must not become a long wake lock on a battery nothing is refilling.
+ *
+ * On external power the budget does not apply. A phone in a powered cradle is exactly where a
+ * dashcam is expected to be, the vehicle pays for the wake lock, and letting the CPU sleep there
+ * meant a slow retry could wait for whatever next happened to wake the phone -- minutes of drive
+ * with no footage for no saving anyone wanted.
  *
  * Pure, so the whole schedule is unit tested.
  */
@@ -85,7 +90,7 @@ object RecoveryPolicy {
      */
     const val FORCED_REBIND_EVERY = 3
 
-    /** How long recovery keeps the CPU awake before it waits for the next natural wake-up. */
+    /** On battery, how long recovery keeps the CPU awake before it waits for the next natural wake-up. */
     const val WAKE_LOCK_BUDGET_MS = 5L * 60 * 1000
 
     /** How long recovery must have lasted before the driver is alerted: past a hiccup, not a blip. */
@@ -108,8 +113,12 @@ object RecoveryPolicy {
     /** True when attempt number [attempt] must rebuild the camera session regardless of the failure. */
     fun forcesRebind(attempt: Int): Boolean = attempt > 0 && attempt % FORCED_REBIND_EVERY == 0
 
-    /** Whether recovery that has been running for [recoveringForMs] may still hold the wake lock. */
-    fun holdsWakeLock(recoveringForMs: Long): Boolean = recoveringForMs < WAKE_LOCK_BUDGET_MS
+    /**
+     * Whether recovery that has been running for [recoveringForMs] may still hold the wake lock:
+     * always while [onExternalPower], otherwise only within [WAKE_LOCK_BUDGET_MS].
+     */
+    fun holdsWakeLock(recoveringForMs: Long, onExternalPower: Boolean): Boolean =
+        onExternalPower || recoveringForMs < WAKE_LOCK_BUDGET_MS
 
     /** Whether recovery that has been running for [recoveringForMs] warrants an alert. */
     fun isOverdue(recoveringForMs: Long): Boolean = recoveringForMs >= ALERT_AFTER_MS

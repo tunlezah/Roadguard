@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Feeds the accelerometer into [ImpactDetector].
@@ -55,6 +56,16 @@ import kotlinx.coroutines.flow.asStateFlow
  * sensors are fused from the gyroscope on phones that have one, and a gyroscope draws far more than
  * an accelerometer. Gravity is derived in both modes the same way, from a filter whose time
  * constant is set in seconds rather than in samples, so the slower rate changes nothing about it.
+ *
+ * ### Overflow
+ *
+ * Samples are handed over without blocking the delivery thread, through a buffer of
+ * [SAMPLE_BUFFER] samples. A batch from the sensor hub arrives all at once -- a quarter of a second
+ * of two sensors is about fifty samples -- and the collector runs on the recorder's serial
+ * dispatcher, which a rollover or a rebind can keep busy for a moment. The buffer holds about ten
+ * seconds at 100 Hz, so only a dispatcher that is truly stuck loses any. When one is lost anyway
+ * it is counted in [droppedSamples] and logged, rather than vanishing: an impact that fell in a gap
+ * would otherwise leave no trace of why it was missed.
  */
 class EventSensorSource(context: Context) {
 
@@ -75,8 +86,13 @@ class EventSensorSource(context: Context) {
     private val gravitySensor: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
     private val gyroscope: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
-    private val _samples = MutableSharedFlow<SensorSample>(extraBufferCapacity = 256)
+    private val _samples = MutableSharedFlow<SensorSample>(extraBufferCapacity = SAMPLE_BUFFER)
     val samples: SharedFlow<SensorSample> = _samples.asSharedFlow()
+
+    private val drops = DropCounter()
+
+    /** Samples lost because the collector had fallen [SAMPLE_BUFFER] behind, since the process started. */
+    val droppedSamples: Long get() = drops.count
 
     private val _available = MutableStateFlow(SensorAvailability())
     val available: StateFlow<SensorAvailability> = _available.asStateFlow()
@@ -204,7 +220,7 @@ class EventSensorSource(context: Context) {
 
     private fun emit(timestampNanos: Long) {
         val linear = latestLinear ?: return
-        _samples.tryEmit(
+        val delivered = _samples.tryEmit(
             SensorSample(
                 elapsedRealtimeNanos = timestampNanos,
                 linearX = linear[0],
@@ -215,10 +231,16 @@ class EventSensorSource(context: Context) {
                 gravityZ = gravityEstimate[2],
             ),
         )
+        if (!delivered && drops.record()) {
+            Log.w(TAG, "the motion collector is behind; ${drops.count} samples dropped so far")
+        }
     }
 
     companion object {
         private const val TAG = "RoadguardSensors"
+
+        /** About ten seconds at 100 Hz; see "Overflow" above. It used to be 256, under three seconds. */
+        const val SAMPLE_BUFFER = 1024
 
         /**
          * 10 ms, i.e. 100 Hz.
@@ -268,6 +290,20 @@ class EventSensorSource(context: Context) {
             return (GRAVITY_TIME_CONSTANT_NANOS.toDouble() / (GRAVITY_TIME_CONSTANT_NANOS + elapsedNanos)).toFloat()
         }
     }
+}
+
+/**
+ * Counts samples the collector could not take, and says when one is worth a log line: the first,
+ * and then once per [logEvery], so a stuck collector is visible without a line per sample.
+ * Thread-safe, though only the delivery thread records.
+ */
+internal class DropCounter(private val logEvery: Long = 100L) {
+    private val dropped = AtomicLong(0L)
+
+    val count: Long get() = dropped.get()
+
+    /** Counts one drop; true when this one should be logged. */
+    fun record(): Boolean = dropped.incrementAndGet() % logEvery == 1L % logEvery
 }
 
 data class SensorAvailability(

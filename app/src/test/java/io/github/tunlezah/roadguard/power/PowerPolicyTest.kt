@@ -15,10 +15,12 @@ import org.junit.Test
  *
  * Three things are pinned here:
  *
- *  * a nearly flat battery stops recording *cleanly*, before the phone dies mid-write, and a
- *    charging phone is never stopped for its battery;
- *  * battery-safe mode switches on when it should -- Battery Saver, the user's threshold, or
- *    unplugging with the battery-safe profile chosen -- and never while charging; and
+ *  * a nearly flat battery stops recording *cleanly*, before the phone dies mid-write -- on
+ *    battery, and on a charger too weak to keep up -- while a phone whose charger is winning
+ *    (or that has only just been plugged in) is never stopped for its battery;
+ *  * battery-safe mode switches on when it should -- Battery Saver, the user's threshold (on
+ *    battery or on a losing charger), or unplugging with the battery-safe profile chosen -- and
+ *    never while the charger is keeping up; and
  *  * battery-safe mode only ever *tightens* what the thermal engine allows, and does not flap
  *    with a loose power plug, because each change costs a camera rebind.
  */
@@ -29,7 +31,14 @@ class PowerPolicyTest {
         charging: Boolean = false,
         plug: PlugType = if (charging) PlugType.AlternatingCurrent else PlugType.None,
         saver: Boolean = false,
-    ) = PowerState(batteryPercent = percent, isCharging = charging, plugType = plug, isPowerSaveMode = saver)
+        falling: Boolean = false,
+    ) = PowerState(
+        batteryPercent = percent,
+        isCharging = charging,
+        plugType = plug,
+        isPowerSaveMode = saver,
+        isLevelFalling = falling,
+    )
 
     // ── Battery level ───────────────────────────────────────────────────────────────────
 
@@ -41,8 +50,49 @@ class PowerPolicyTest {
     }
 
     @Test
-    fun `a charging phone is never stopped for its battery`() {
+    fun `a charging phone whose level is not falling is never stopped for its battery`() {
         assertThat(PowerPolicy.evaluateBattery(power(1, charging = true), Settings())).isEqualTo(PowerAction.None)
+    }
+
+    @Test
+    fun `a nearly flat phone that has just been plugged in keeps recording`() {
+        // The level has not moved since the charger arrived (BatteryTrend resets on a charging
+        // change), so it is not falling. It is about to rise; stopping now would lose the trip.
+        val justPluggedIn = power(PowerPolicy.HARD_STOP_BATTERY_PERCENT, charging = true, falling = false)
+        assertThat(PowerPolicy.evaluateBattery(justPluggedIn, Settings())).isEqualTo(PowerAction.None)
+        assertThat(PowerPolicy.batterySafe(justPluggedIn, Settings())).isFalse()
+    }
+
+    @Test
+    fun `a charger too weak to keep up is stopped at the floor like a battery`() {
+        val losing = power(PowerPolicy.HARD_STOP_BATTERY_PERCENT, charging = true, plug = PlugType.Usb, falling = true)
+        assertThat(PowerPolicy.evaluateBattery(losing, Settings()))
+            .isEqualTo(PowerAction.StopForLowBattery(PowerPolicy.HARD_STOP_BATTERY_PERCENT))
+    }
+
+    @Test
+    fun `battery level decisions across charging, level and trend`() {
+        val settings = Settings(batterySafeThresholdPercent = 15)
+        val levels = listOf(1, 3, 4, 10, 15, 16, 50, 100)
+        for (charging in listOf(false, true)) {
+            for (falling in listOf(false, true)) {
+                for (level in levels) {
+                    val state = power(level, charging = charging, falling = falling)
+                    // On battery the trend does not matter. On a charger only a falling level counts.
+                    val draining = !charging || falling
+                    val expectedAction = when {
+                        !draining -> PowerAction.None
+                        level <= PowerPolicy.HARD_STOP_BATTERY_PERCENT -> PowerAction.StopForLowBattery(level)
+                        level <= 15 -> PowerAction.BatterySafeProfile
+                        else -> PowerAction.None
+                    }
+                    val name = "charging=$charging falling=$falling level=$level"
+                    assertWithMessage(name).that(PowerPolicy.evaluateBattery(state, settings)).isEqualTo(expectedAction)
+                    assertWithMessage(name).that(PowerPolicy.batterySafe(state, settings))
+                        .isEqualTo(draining && level <= 15)
+                }
+            }
+        }
     }
 
     @Test
@@ -95,10 +145,39 @@ class PowerPolicyTest {
     }
 
     @Test
-    fun `charging turns battery-safe mode off, even below the threshold`() {
+    fun `charging that keeps up turns battery-safe mode off, even below the threshold`() {
         assertThat(PowerPolicy.batterySafe(power(5, charging = true), Settings())).isFalse()
         val unplugSetting = Settings(onPowerDisconnected = PowerDisconnectedAction.BatterySafeProfile)
         assertThat(PowerPolicy.batterySafe(power(5, charging = true), unplugSetting)).isFalse()
+    }
+
+    @Test
+    fun `charging while losing ground counts as battery-safe only at or below the threshold`() {
+        val settings = Settings(batterySafeThresholdPercent = 15)
+        assertThat(PowerPolicy.batterySafe(power(15, charging = true, falling = true), settings)).isTrue()
+        assertThat(PowerPolicy.batterySafe(power(16, charging = true, falling = true), settings)).isFalse()
+        // Unplug-to-battery-safe is about being unplugged; a losing charger above the threshold
+        // is still plugged in.
+        val unplugSetting = settings.copy(onPowerDisconnected = PowerDisconnectedAction.BatterySafeProfile)
+        assertThat(PowerPolicy.batterySafe(power(60, charging = true, falling = true), unplugSetting)).isFalse()
+    }
+
+    @Test
+    fun `on a losing charger the threshold is judged against the lowest level since the fall began`() {
+        val settings = Settings(batterySafeThresholdPercent = 15)
+        // Fell to 15, gave one percent back: still losing ground, still battery-safe.
+        val backUpOne = power(16, charging = true, falling = true).copy(fallingLowPercent = 15)
+        assertThat(PowerPolicy.batterySafe(backUpOne, settings)).isTrue()
+        // Never reached the threshold: off, as before.
+        val aboveAll = power(17, charging = true, falling = true).copy(fallingLowPercent = 16)
+        assertThat(PowerPolicy.batterySafe(aboveAll, settings)).isFalse()
+        // Not falling: the lowest point is irrelevant and the charger is keeping up.
+        val recovered = power(16, charging = true, falling = false)
+        assertThat(PowerPolicy.batterySafe(recovered, settings)).isFalse()
+        // The hard stop is still judged on the level itself.
+        val floor = PowerPolicy.HARD_STOP_BATTERY_PERCENT
+        val aboveFloor = power(floor + 1, charging = true, falling = true).copy(fallingLowPercent = floor)
+        assertThat(PowerPolicy.evaluateBattery(aboveFloor, settings)).isEqualTo(PowerAction.BatterySafeProfile)
     }
 
     @Test
@@ -159,6 +238,9 @@ class PowerPolicyTest {
             assertWithMessage("$level quality steps").that(safe.qualityStepDown).isEqualTo(plan.qualityStepDown)
             val planCap = plan.frameRateCap
             if (planCap != null) assertWithMessage("$level fps").that(safe.frameRateCap).isAtMost(planCap)
+            val segmentCap = plan.maxSegmentSeconds
+            if (segmentCap != null) assertWithMessage("$level segment").that(safe.maxSegmentSeconds).isAtMost(segmentCap)
+            assertWithMessage("$level dim").that(safe.dimDisplay || !plan.dimDisplay).isTrue()
         }
     }
 
@@ -172,6 +254,19 @@ class PowerPolicyTest {
         assertThat(safe.allowNightAssist).isFalse()
         assertThat(safe.mapRenderBudget).isEqualTo(MapRenderBudget.Reduced)
         assertThat(safe.reduceUiAnimation).isTrue()
+    }
+
+    @Test
+    fun `battery-safe mode keeps clips to a minute`() {
+        // A nearly flat phone can die without warning, and only a closed clip is playable.
+        for (level in ThermalLevel.entries) {
+            val safe = PowerPolicy.restrain(planFor(level), batterySafe = true)
+            assertWithMessage(level.name).that(safe.maxSegmentSeconds).isEqualTo(PowerPolicy.BATTERY_SAFE_MAX_SEGMENT_SECONDS)
+        }
+        assertThat(PowerPolicy.BATTERY_SAFE_MAX_SEGMENT_SECONDS).isEqualTo(60)
+        // A tighter cap already in the plan is kept.
+        val tighter = planFor(ThermalLevel.Normal).copy(maxSegmentSeconds = 30)
+        assertThat(PowerPolicy.restrain(tighter, batterySafe = true).maxSegmentSeconds).isEqualTo(30)
     }
 
     @Test

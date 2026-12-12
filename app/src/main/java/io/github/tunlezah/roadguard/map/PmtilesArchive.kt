@@ -7,7 +7,6 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.zip.GZIPInputStream
 
 /**
  * Just enough of the PMTiles v3 container to tell a usable map archive from an unusable one.
@@ -47,6 +46,12 @@ object PmtilesArchive {
 
     /** Guards against reading a silly amount of JSON out of a hostile or corrupt file. */
     private const val MAX_METADATA_BYTES = 4 * 1024 * 1024
+
+    /**
+     * The same guard after inflation. [MAX_METADATA_BYTES] bounds only the compressed bytes, and a
+     * few megabytes of gzip can expand to gigabytes. Real metadata is a few kilobytes of JSON.
+     */
+    const val MAX_INFLATED_METADATA_BYTES = 16L * 1024 * 1024
 
     private const val TAG = "RoadguardPmtiles"
 
@@ -145,7 +150,8 @@ object PmtilesArchive {
         compression: Int,
     ): Set<String> {
         if (length <= 0 || length > MAX_METADATA_BYTES) return emptySet()
-        if (offset < 0 || offset + length > raf.length()) return emptySet()
+        // Written as a subtraction so a huge offset cannot wrap the sum negative and pass.
+        if (offset < 0 || offset > raf.length() - length) return emptySet()
 
         val raw = ByteArray(length.toInt())
         raf.seek(offset)
@@ -153,9 +159,9 @@ object PmtilesArchive {
 
         val text = when (compression) {
             COMPRESSION_NONE -> raw.toString(Charsets.UTF_8)
-            COMPRESSION_GZIP -> GZIPInputStream(raw.inputStream()).use {
-                it.readBytes().toString(Charsets.UTF_8)
-            }
+            // Over the ceiling this throws, and [read] reports the archive as unreadable: metadata
+            // that size is not something a genuine archive carries.
+            COMPRESSION_GZIP -> BoundedGzip.inflate(raw, MAX_INFLATED_METADATA_BYTES).toString(Charsets.UTF_8)
             // Brotli and zstd are legal in the spec but need a codec Android does not ship. Treat
             // them as "cannot tell" rather than "bad": the caller distinguishes an empty layer set
             // from a mismatched one.

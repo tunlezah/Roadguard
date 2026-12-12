@@ -92,4 +92,37 @@ class SessionJournalTest {
         assertThat(restarted.takeInterruptedSession()).isNull()
         assertThat(restarted.wasUserStopped()).isTrue()
     }
+
+    @Test
+    fun `a resume token works once, for the journal that issued it`() {
+        val token = SessionJournal(context).issueResumeToken()
+
+        // A new journal stands in for the activity reading what the service wrote.
+        assertThat(SessionJournal(context).consumeResumeToken(token)).isTrue()
+        assertThat(SessionJournal(context).consumeResumeToken(token)).isFalse()
+    }
+
+    @Test
+    fun `nothing but the issued token resumes`() {
+        val journal = SessionJournal(context)
+        assertThat(journal.consumeResumeToken("anything")).isFalse()
+
+        val token = journal.issueResumeToken()
+        assertThat(journal.consumeResumeToken(null)).isFalse()
+        assertThat(journal.consumeResumeToken("")).isFalse()
+        assertThat(journal.consumeResumeToken(token + "x")).isFalse()
+        // A wrong guess must not burn the real token.
+        assertThat(journal.consumeResumeToken(token)).isTrue()
+    }
+
+    @Test
+    fun `issuing a new token retires the old one`() {
+        val journal = SessionJournal(context)
+        val first = journal.issueResumeToken()
+        val second = journal.issueResumeToken()
+
+        assertThat(second).isNotEqualTo(first)
+        assertThat(journal.consumeResumeToken(first)).isFalse()
+        assertThat(journal.consumeResumeToken(second)).isTrue()
+    }
 }

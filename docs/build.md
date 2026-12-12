@@ -257,5 +257,6 @@ Reproduced from a clean invocation of the commands in §2 in this environment:
 Exact byte sizes are in `docs/benchmarking.md` §1, with the caveat that they change with every
 dependency bump.
 
-**Not verified:** the app has never been installed on a physical device or an emulator in this
-work. See `docs/testing.md`.
+**Not recorded:** a clean build says nothing about how the app runs. Roadguard has been installed
+on real phones and driven with, but no test result or measurement from those installs has been
+written down. See `docs/testing.md`.

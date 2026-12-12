@@ -232,6 +232,7 @@ class MapRepository(
             url = chosen.downloadUrl,
             target = archive,
             expectedSha256 = chosen.sha256,
+            expectedSize = chosen.sizeBytes,
         ) { bytes, total, rate ->
             _installState.value = MapInstallState.Downloading(chosen.id, bytes, total ?: chosen.sizeBytes, rate)
         }

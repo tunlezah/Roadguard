@@ -14,12 +14,12 @@ import java.io.RandomAccessFile
  * index and no normal player will open it.
  *
  * Roadguard therefore checks every incomplete file on start-up with a cheap top-level box scan
- * -- no decoder, no metadata retriever, a few reads -- and classifies it. It deliberately does
- * **not** claim to repair anything: rebuilding a `moov` atom means walking every sample in the
- * `mdat` and reconstructing the sample tables, which is a video-repair tool, not something to
- * attempt inside a recorder that is about to start recording again. Unrecoverable files are
- * moved to the quarantine directory, counted, and reported -- never silently deleted, because
- * the file the user most wants may be exactly the one that got truncated.
+ * -- no decoder, no metadata retriever, a few reads -- and classifies it. This class only judges;
+ * it repairs nothing. A file without an index is moved to the quarantine directory, counted, and
+ * reported -- never silently deleted, because the file the user most wants may be exactly the one
+ * that got truncated -- and [Mp4Salvage] then tries to rebuild a playable copy of it beside the
+ * other recordings, leaving the quarantined original as it was. Salvage also uses [inspect] as
+ * its final check of the copy it wrote.
  */
 object Mp4Inspector {
 
@@ -96,7 +96,11 @@ object Mp4Inspector {
                 raf.readFully(typeBytes)
                 val type = String(typeBytes, Charsets.US_ASCII)
                 val (size, headerSize) = when (size32) {
-                    1L -> raf.readLong() to 16L
+                    // A 64-bit size of zero is a placeholder never filled in: a muxer that was
+                    // stopped before it could write the real size. Like a 32-bit zero, it can
+                    // only mean "to the end of the file"; without this, a truncated file's media
+                    // box was not seen at all and the file was called unreadable, not truncated.
+                    1L -> raf.readLong().let { large -> if (large == 0L) length - offset else large } to 16L
                     0L -> (length - offset) to 8L
                     else -> size32 to 8L
                 }
@@ -237,7 +241,8 @@ sealed interface Mp4Verdict {
 
     /**
      * Media data is present but there is no usable index, which is what a hard kill during
-     * recording produces. Not repairable in-app; quarantined and reported.
+     * recording produces. Quarantined and reported; the reconciler then hands the quarantined file
+     * to [Mp4Salvage], which may write a playable copy beside the other recordings.
      */
     data class TruncatedNoIndex(val fileBytes: Long, val mediaBytes: Long) : Mp4Verdict
 

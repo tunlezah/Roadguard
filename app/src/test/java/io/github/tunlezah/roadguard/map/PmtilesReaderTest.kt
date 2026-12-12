@@ -1,11 +1,13 @@
 package io.github.tunlezah.roadguard.map
 
 import com.google.common.truth.Truth.assertThat
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.GZIPOutputStream
@@ -176,6 +178,146 @@ class PmtilesReaderTest {
         assertThat(places.map { it.name }).containsExactly("Braddon")
     }
 
+    // ── Hostile compression ───────────────────────────────────────────────────────────
+
+    @Test
+    fun `bounded inflation returns data up to the limit and refuses one byte more`() {
+        val exact = gzippedZeros(4_096)
+
+        assertThat(BoundedGzip.inflate(exact, 4_096)).hasLength(4_096)
+        assertThrows(IOException::class.java) { BoundedGzip.inflate(exact, 4_095) }
+    }
+
+    @Test
+    fun `a gzip bomb tile is refused instead of inflated`() {
+        // A tile that inflates one byte past the ceiling. It is about 65 KB on disk -- gzip shrinks
+        // zeros roughly a thousand to one -- which is the whole point of a bomb, and why the bytes
+        // are generated here rather than committed.
+        val bomb = gzippedZeros(PmtilesReader.MAX_INFLATED_BLOCK_BYTES + 1)
+        val archive = archive(tiles = mapOf(Triple(12, bx, by) to bomb), tilesAlreadyGzipped = true)
+
+        PmtilesReader.open(archive)!!.use { reader ->
+            assertThrows(IOException::class.java) { reader.tile(12, bx, by) }
+        }
+    }
+
+    @Test
+    fun `a gzip bomb directory is refused instead of inflated`() {
+        val archive = archive(
+            tiles = mapOf(Triple(12, bx, by) to placesTile(12, bx, by, listOf(braddon))),
+            rootOverride = gzippedZeros(PmtilesReader.MAX_INFLATED_BLOCK_BYTES + 1),
+        )
+
+        PmtilesReader.open(archive)!!.use { reader ->
+            assertThrows(IOException::class.java) { reader.tile(12, bx, by) }
+        }
+    }
+
+    // ── Hostile counts ────────────────────────────────────────────────────────────────
+
+    @Test
+    fun `a packed field at the value cap still decodes`() {
+        // A point whose geometry carries the place and then padding up to exactly the cap: the
+        // decoder reads only the first three values, so the place comes back.
+        val tile = tileWithLayers(listOf(layer("places", listOf(pointFeature(braddon, 12, bx, by)))))
+        val padded = tileWithLayers(
+            listOf(layer("places", listOf(pointFeatureWithGeometryPadding(braddon, VectorTileDecoder.MAX_PACKED_VALUES - 3)))),
+        )
+
+        assertThat(VectorTileDecoder.places(tile, 12, bx, by).map { it.name }).containsExactly("Braddon")
+        assertThat(VectorTileDecoder.places(padded, 12, bx, by).map { it.name }).containsExactly("Braddon")
+    }
+
+    @Test
+    fun `a packed field one value over the cap is refused`() {
+        val tile = tileWithLayers(
+            listOf(layer("places", listOf(pointFeatureWithGeometryPadding(braddon, VectorTileDecoder.MAX_PACKED_VALUES - 2)))),
+        )
+
+        val thrown = assertThrows(IOException::class.java) { VectorTileDecoder.places(tile, 12, bx, by) }
+        assertThat(thrown.message).contains("exceeds")
+    }
+
+    @Test
+    fun `a directory claiming more entries than its bytes can hold is refused before allocating`() {
+        // Four bytes claiming the absolute cap's worth of entries. Each entry needs at least four
+        // bytes, so this is refused on the byte count alone.
+        val claim = ByteArrayOutputStream().also { varint(it, 1_000_000) }.toByteArray() + ByteArray(1)
+        val archive = archive(
+            tiles = mapOf(Triple(12, bx, by) to placesTile(12, bx, by, listOf(braddon))),
+            rootOverride = gzip(claim),
+        )
+
+        PmtilesReader.open(archive)!!.use { reader ->
+            val thrown = assertThrows(IOException::class.java) { reader.tile(12, bx, by) }
+            assertThat(thrown.message).contains("implausible directory size")
+        }
+    }
+
+    @Test
+    fun `a directory over the absolute entry cap is refused even when its bytes could hold it`() {
+        val count = 1_000_001L
+        val claim = ByteArrayOutputStream().also { out ->
+            varint(out, count)
+            out.write(ByteArray((count * 4).toInt()))
+        }.toByteArray()
+        val archive = archive(
+            tiles = mapOf(Triple(12, bx, by) to placesTile(12, bx, by, listOf(braddon))),
+            rootOverride = gzip(claim),
+        )
+
+        PmtilesReader.open(archive)!!.use { reader ->
+            val thrown = assertThrows(IOException::class.java) { reader.tile(12, bx, by) }
+            assertThat(thrown.message).contains("implausible directory size")
+        }
+    }
+
+    @Test
+    fun `a directory whose count exactly fills its bytes is not refused for its size`() {
+        // Three entries of four one-byte varints after a one-byte count: 13 bytes, and 3 <= 13 / 4.
+        // The entries are nonsense, so the read fails later -- but not on the size check.
+        val claim = ByteArrayOutputStream().also { out ->
+            varint(out, 3)
+            out.write(ByteArray(12))
+        }.toByteArray()
+        val archive = archive(
+            tiles = mapOf(Triple(12, bx, by) to placesTile(12, bx, by, listOf(braddon))),
+            rootOverride = gzip(claim),
+        )
+
+        PmtilesReader.open(archive)!!.use { reader ->
+            val thrown = runCatching { reader.tile(12, bx, by) }.exceptionOrNull()
+            assertThat(thrown?.message.orEmpty()).doesNotContain("implausible directory size")
+        }
+    }
+
+    /** A point feature for [place] whose geometry has [padding] extra one-byte values after the point. */
+    private fun pointFeatureWithGeometryPadding(place: PlacePoint, padding: Int): ByteArray {
+        val n = (1 shl 12).toDouble()
+        val fx = (place.longitude + 180.0) / 360.0 * n - bx
+        val radians = Math.toRadians(place.latitude)
+        val fy = (1.0 - Math.log(Math.tan(radians) + 1.0 / Math.cos(radians)) / Math.PI) / 2.0 * n - by
+        val moveTo = (1 or (1 shl 3)).toLong()
+        return feature(
+            type = 1,
+            tags = listOf(0, valueIndex(place.name), 1, valueIndex(place.kind), 2, valueIndex(place.kindDetail ?: ""), 3, valueIndex(place.population.toString())),
+            geometry = listOf(moveTo, zigzag(Math.round(fx * 4096)), zigzag(Math.round(fy * 4096))) + List(padding) { 0L },
+        )
+    }
+
+    /** [count] zero bytes, gzipped, without ever holding the uncompressed bytes in memory. */
+    private fun gzippedZeros(count: Long): ByteArray = ByteArrayOutputStream().also { buffer ->
+        GZIPOutputStream(buffer).use { gz ->
+            val chunk = ByteArray(64 * 1024)
+            var left = count
+            while (left > 0) {
+                val n = minOf(left, chunk.size.toLong()).toInt()
+                gz.write(chunk, 0, n)
+                left -= n
+            }
+        }
+    }.toByteArray()
+
     // ── Fixtures ──────────────────────────────────────────────────────────────────────
 
     private val braddon = PlacePoint("Braddon", "neighbourhood", "suburb", 0, -35.2708, 149.1357)
@@ -197,10 +339,14 @@ class PmtilesReaderTest {
         useLeaf: Boolean = false,
         runLength: Long = 1,
         bounds: MapBounds? = null,
+        tilesAlreadyGzipped: Boolean = false,
+        rootOverride: ByteArray? = null,
     ): File {
         val tileData = ByteArrayOutputStream()
         val entries = tiles.entries
-            .map { (zxy, bytes) -> PmtilesReader.tileId(zxy.first, zxy.second, zxy.third) to gzip(bytes) }
+            .map { (zxy, bytes) ->
+                PmtilesReader.tileId(zxy.first, zxy.second, zxy.third) to (if (tilesAlreadyGzipped) bytes else gzip(bytes))
+            }
             .sortedBy { it.first }
             .map { (id, gz) ->
                 val offset = tileData.size().toLong()
@@ -209,7 +355,10 @@ class PmtilesReaderTest {
             }
         val leafBytes: ByteArray
         val rootBytes: ByteArray
-        if (useLeaf) {
+        if (rootOverride != null) {
+            leafBytes = ByteArray(0)
+            rootBytes = rootOverride
+        } else if (useLeaf) {
             leafBytes = gzip(directory(entries))
             rootBytes = gzip(directory(listOf(Entry(entries.first().tileId, 0, leafBytes.size.toLong(), 0))))
         } else {

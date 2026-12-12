@@ -147,7 +147,7 @@ the previous file is still finalising. CameraX's `Recorder` state machine explic
 start issued while it is `STOPPING` and services it on finalize; that is the minimum-gap path
 AndroidX offers. A small gap remains unavoidable — the video `MediaCodec` is
 stopped and the next segment needs a fresh keyframe — and `docs/testing.md` records that this
-gap has not been measured on hardware.
+gap has no recorded measurement.
 
 `SegmentPlanner` decides *whether* to roll over, from one prioritised set of reasons:
 

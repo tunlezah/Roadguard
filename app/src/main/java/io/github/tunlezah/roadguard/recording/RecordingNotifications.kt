@@ -5,6 +5,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings as AndroidSettings
 import androidx.core.app.NotificationCompat
 import io.github.tunlezah.roadguard.R
 import io.github.tunlezah.roadguard.reminder.ReminderStatus
@@ -21,9 +23,30 @@ import io.github.tunlezah.roadguard.ui.MainActivity
  *
  * Alerts interrupt only for things a driver would want to know at the next set of lights:
  * recording that has been interrupted for more than a moment, recording that stopped without
- * being asked to, and a recording Android cut short that can be resumed with a tap. A session that
- * switched itself off because the car stayed parked is told too, but silently: nothing went wrong,
- * the driver just needs to know recording will not come back by itself.
+ * being asked to, and a recording Android cut short that can be resumed with a tap. Those go on
+ * their own urgent channel ([CHANNEL_URGENT]) with sound and vibration, because a phone in a
+ * mount is heard, not read. A session that switched itself off because the car stayed parked is
+ * told too, but silently: nothing went wrong, the driver just needs to know recording will not
+ * come back by itself. The other notices -- power arriving while the app is in the background,
+ * protected footage squeezing the loop, Android settings that may cost footage -- use the ordinary
+ * alerts channel.
+ *
+ * ### Lock screen
+ *
+ * The recording notification is public, controls included: stopping and starting stay possible
+ * without unlocking. It therefore never names a reminder place, in any version: a name like "Home"
+ * on a locked phone in a parked car tells a passer-by whose car it is and where they live. A
+ * private notification with a redacted public version would not be enough, because Android shows
+ * the private text on the lock screen unless the user has chosen to hide sensitive content, and by
+ * default they have not. The place's name stays inside the app.
+ *
+ * ### Resume prompts
+ *
+ * Every notification that opens the app recording carries a fresh one-time token from
+ * [issueResumeToken], next to the old boolean extra. The activity is exported, so the boolean on
+ * its own could be sent by any app; the token can only have come from here. All of them share one
+ * request code and are posted with `FLAG_UPDATE_CURRENT`, so every visible prompt delivers the
+ * newest token -- the only one the journal still accepts.
  *
  * ### Cost
  *
@@ -31,13 +54,15 @@ import io.github.tunlezah.roadguard.ui.MainActivity
  * value changes. It used to be rebuilt -- with three fresh `PendingIntent`s, each a binder call --
  * and re-posted for every progress report the recorder made, which is every encoded frame.
  */
-class RecordingNotifications(private val context: Context) {
+class RecordingNotifications(
+    private val context: Context,
+    private val issueResumeToken: () -> String,
+) {
 
     private val manager = context.getSystemService(NotificationManager::class.java)
 
     // Created once and reused: each PendingIntent lookup is a call into the system server.
     private val openIntent: PendingIntent by lazy { activityIntent(REQUEST_OPEN, resume = false) }
-    private val resumeIntent: PendingIntent by lazy { activityIntent(REQUEST_RESUME, resume = true) }
     private val protectIntent: PendingIntent by lazy { servicePendingIntent(RecordingService.ACTION_PROTECT, REQUEST_PROTECT) }
     private val stopIntent: PendingIntent by lazy { servicePendingIntent(RecordingService.ACTION_STOP, REQUEST_STOP) }
     private val startIntent: PendingIntent by lazy { servicePendingIntent(RecordingService.ACTION_START, REQUEST_START) }
@@ -79,24 +104,45 @@ class RecordingNotifications(private val context: Context) {
             description = "Tells you when recording is interrupted or stops, and when it can be resumed."
             setShowBadge(true)
         }
+        // A channel's importance cannot be changed by the app once it exists -- only the user can
+        // -- so the urgent alerts have a channel of their own rather than raising this one.
+        val urgent = NotificationChannel(
+            CHANNEL_URGENT,
+            "Recording stopped or interrupted",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Sounds and vibrates when recording is interrupted or stops without being asked to."
+            setShowBadge(true)
+            enableVibration(true)
+            vibrationPattern = URGENT_VIBRATION
+            lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+        }
         manager?.createNotificationChannel(recording)
         manager?.createNotificationChannel(alerts)
+        manager?.createNotificationChannel(urgent)
     }
 
     fun build(state: RecordingUiState, storageSummary: String?, reminder: ReminderStatus? = null): android.app.Notification =
         build(contentFor(state, storageSummary, reminder))
 
-    fun build(content: Content): android.app.Notification {
+    fun build(content: Content): android.app.Notification =
+        recordingBuilder(content)
+            // Public because nothing in it is private: the text never names a place (see the
+            // class comment), and the controls are meant to work over the lock screen.
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+
+    private fun recordingBuilder(content: Content): NotificationCompat.Builder {
+        val text = content.text
         val builder = NotificationCompat.Builder(context, CHANNEL_RECORDING)
             .setSmallIcon(content.iconRes)
             .setContentTitle(content.title)
-            .setContentText(content.text.ifEmpty { "Tap to open Roadguard" })
-            .setStyle(NotificationCompat.BigTextStyle().bigText(content.text))
+            .setContentText(text.ifEmpty { "Tap to open Roadguard" })
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(content.ongoing)
             .setSilent(true)
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openIntent)
 
         when (content.actions) {
@@ -120,18 +166,18 @@ class RecordingNotifications(private val context: Context) {
             }
             Actions.None -> Unit
         }
-        return builder.build()
+        return builder
     }
 
     /** Recording has been interrupted for longer than a blip, and Roadguard is still trying. */
-    fun notifyInterrupted(detail: String) = notifyAlert(
+    fun notifyInterrupted(detail: String) = notifyUrgent(
         id = NOTIFICATION_INTERRUPTED,
         title = "Recording interrupted",
         message = detail,
     )
 
-    /** Recording stopped and will not restart by itself. */
-    fun notifyStopped(detail: String) = notifyAlert(
+    /** Recording stopped by a fault or a nearly flat battery, and will not restart by itself. */
+    fun notifyStopped(detail: String) = notifyUrgent(
         id = NOTIFICATION_STOPPED,
         title = "Roadguard stopped recording",
         message = detail,
@@ -143,18 +189,63 @@ class RecordingNotifications(private val context: Context) {
      * and a visible app may start the camera.
      */
     fun notifyResumePrompt() {
+        // Urgent: recording stopped without the driver asking, which is what that channel is for.
         val message = "Android closed Roadguard while it was recording. Tap to resume recording."
-        val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
+        val resume = resumeIntent()
+        val notification = NotificationCompat.Builder(context, CHANNEL_URGENT)
             .setSmallIcon(R.drawable.ic_warning)
             .setContentTitle("Recording was interrupted")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
-            .setContentIntent(resumeIntent)
-            .addAction(R.drawable.ic_fiber_manual_record, "Resume recording", resumeIntent)
+            .setContentIntent(resume)
+            .addAction(R.drawable.ic_fiber_manual_record, "Resume recording", resume)
             .build()
         runCatching { manager?.notify(NOTIFICATION_RESUME, notification) }
+    }
+
+    /**
+     * Vehicle power arrived while Roadguard was in the background, with "start on power" set.
+     * Android does not let a camera service start from the background, so the most Roadguard can
+     * do is make starting one tap; see [PowerStartPrompter].
+     */
+    fun notifyPowerPrompt() {
+        val resume = resumeIntent()
+        val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_videocam)
+            .setContentTitle(POWER_PROMPT_TITLE)
+            .setContentText(POWER_PROMPT_MESSAGE)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(POWER_PROMPT_MESSAGE))
+            .setAutoCancel(true)
+            .setContentIntent(resume)
+            .addAction(R.drawable.ic_fiber_manual_record, "Record", resume)
+            .build()
+        runCatching { manager?.notify(NOTIFICATION_POWER_PROMPT, notification) }
+    }
+
+    /** Protected footage has started squeezing the loop; see [StorageSqueezeAlarm]. */
+    fun notifyStorageSqueeze(squeeze: StorageSqueeze) = notifyAlert(
+        id = NOTIFICATION_STORAGE,
+        title = StorageSqueezeAlarm.TITLE,
+        message = StorageSqueezeAlarm.message(squeeze),
+    )
+
+    /**
+     * Android's settings may cost the driver footage or a warning; the tap opens the system page
+     * where it is changed. Posted on the ordinary channel: recording carries on regardless.
+     */
+    fun notifyBackgroundHealth(alert: BackgroundHealthAlert) {
+        val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_warning)
+            .setContentTitle(alert.title)
+            .setContentText(alert.message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(alert.message))
+            .setAutoCancel(true)
+            .setContentIntent(settingsIntent(alert.page))
+            .build()
+        runCatching { manager?.notify(NOTIFICATION_HEALTH, notification) }
     }
 
     /**
@@ -165,6 +256,7 @@ class RecordingNotifications(private val context: Context) {
      */
     fun notifyStoppedWhileParked(parkedMinutes: Int) {
         val message = parkedStopMessage(parkedMinutes)
+        val resume = resumeIntent()
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_local_parking)
             .setContentTitle(PARKED_STOP_TITLE)
@@ -172,8 +264,8 @@ class RecordingNotifications(private val context: Context) {
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setSilent(true)
             .setAutoCancel(true)
-            .setContentIntent(resumeIntent)
-            .addAction(R.drawable.ic_fiber_manual_record, "Record", resumeIntent)
+            .setContentIntent(resume)
+            .addAction(R.drawable.ic_fiber_manual_record, "Record", resume)
             .build()
         runCatching { manager?.notify(NOTIFICATION_PARKED, notification) }
     }
@@ -190,6 +282,25 @@ class RecordingNotifications(private val context: Context) {
         runCatching { manager?.notify(id, notification) }
     }
 
+    /**
+     * An alert on the urgent channel. Public on the lock screen: these messages carry no place
+     * or file names, and "recording stopped" is exactly what a driver must be able to read on a
+     * locked phone in a mount.
+     */
+    private fun notifyUrgent(id: Int, title: String, message: String) {
+        val notification = NotificationCompat.Builder(context, CHANNEL_URGENT)
+            .setSmallIcon(R.drawable.ic_warning)
+            .setContentTitle(title)
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        runCatching { manager?.notify(id, notification) }
+    }
+
     fun cancelAlert(id: Int) {
         runCatching { manager?.cancel(id) }
     }
@@ -199,10 +310,41 @@ class RecordingNotifications(private val context: Context) {
         requestCode,
         Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            if (resume) putExtra(MainActivity.EXTRA_RESUME_RECORDING, true)
+            if (resume) {
+                putExtra(MainActivity.EXTRA_RESUME_RECORDING, true)
+                putExtra(MainActivity.EXTRA_RESUME_TOKEN, issueResumeToken())
+            }
         },
+        // FLAG_UPDATE_CURRENT replaces the extras of the existing PendingIntent, so a prompt
+        // already on screen hands over the newest token too, rather than one the journal has
+        // since replaced.
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
+
+    /**
+     * A fresh "open the app recording" intent. Made per notification, never cached: each one
+     * issues a new token, and a cached intent would carry a token that has since been replaced.
+     */
+    private fun resumeIntent(): PendingIntent = activityIntent(REQUEST_RESUME, resume = true)
+
+    /** The system page for [page]. Each is a public settings action needing no permission. */
+    private fun settingsIntent(page: HealthSettingsPage): PendingIntent {
+        val intent = when (page) {
+            HealthSettingsPage.AppDetails -> Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.fromParts("package", context.packageName, null))
+            HealthSettingsPage.AppNotifications -> Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+            HealthSettingsPage.UrgentChannel -> Intent(AndroidSettings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+                .putExtra(AndroidSettings.EXTRA_CHANNEL_ID, CHANNEL_URGENT)
+        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return PendingIntent.getActivity(
+            context,
+            REQUEST_HEALTH,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
 
     private fun servicePendingIntent(action: String, requestCode: Int): PendingIntent =
         PendingIntent.getService(
@@ -216,6 +358,9 @@ class RecordingNotifications(private val context: Context) {
         const val CHANNEL_RECORDING = "roadguard.recording"
         const val CHANNEL_ALERTS = "roadguard.alerts"
 
+        /** High importance, sound and vibration: recording interrupted, or stopped by a fault. */
+        const val CHANNEL_URGENT = "roadguard.alerts.urgent"
+
         const val NOTIFICATION_RECORDING = 1001
         const val NOTIFICATION_STORAGE = 1002
         const val NOTIFICATION_THERMAL = 1003
@@ -223,6 +368,8 @@ class RecordingNotifications(private val context: Context) {
         const val NOTIFICATION_INTERRUPTED = 1005
         const val NOTIFICATION_STOPPED = 1006
         const val NOTIFICATION_PARKED = 1007
+        const val NOTIFICATION_HEALTH = 1008
+        const val NOTIFICATION_POWER_PROMPT = 1009
 
         private const val REQUEST_OPEN = 1
         private const val REQUEST_STOP = 2
@@ -230,10 +377,23 @@ class RecordingNotifications(private val context: Context) {
         private const val REQUEST_START = 4
         private const val REQUEST_RESUME = 5
         private const val REQUEST_SILENCE = 6
+        private const val REQUEST_HEALTH = 7
+
+        /** Long enough to notice through a pocket or a mount, short enough not to alarm. */
+        private val URGENT_VIBRATION = longArrayOf(0, 400, 200, 400)
+
+        const val POWER_PROMPT_TITLE = "Power connected"
+        const val POWER_PROMPT_MESSAGE = "Power connected - tap to start recording."
 
         const val SILENCE_ACTION_LABEL = "Silence reminder"
 
         const val PARKED_STOP_TITLE = "Recording stopped while parked"
+
+        /**
+         * Stands in for "Parked at <place>" in the notification, which the lock screen shows. The
+         * place's own name appears only inside the app, and there only while it is unlocked.
+         */
+        const val PUBLIC_PLACE_PHRASE = "Parked at a reminder place"
 
         /** What the driver reads when a parked session has switched itself off. */
         fun parkedStopMessage(parkedMinutes: Int): String =
@@ -245,7 +405,8 @@ class RecordingNotifications(private val context: Context) {
          * in every state is unit tested.
          *
          * @param reminder the location reminder's status. While parked at a reminder place the
-         *   notification names the place and, while the chime is repeating, offers to silence it.
+         *   notification says so -- without naming the place -- and, while the chime is repeating,
+         *   offers to silence it.
          */
         fun contentFor(
             state: RecordingUiState,
@@ -266,10 +427,11 @@ class RecordingNotifications(private val context: Context) {
                 // While parked nothing is being recorded, so the profile would only mislead.
                 if (parked) {
                     add("Recording paused. It resumes when the car moves")
+                    // Says that a reminder is on, never which place it is for: this text is shown
+                    // on the lock screen.
                     when (reminder) {
-                        is ReminderStatus.Reminding ->
-                            add("Parked at ${reminder.match.location.name}: stop Roadguard if you have finished driving")
-                        is ReminderStatus.Silenced -> add("Parked at ${reminder.match.location.name}: reminder silenced")
+                        is ReminderStatus.Reminding -> add("$PUBLIC_PLACE_PHRASE: stop Roadguard if you have finished driving")
+                        is ReminderStatus.Silenced -> add("$PUBLIC_PLACE_PHRASE: reminder silenced")
                         is ReminderStatus.Idle, null -> Unit
                     }
                 } else {

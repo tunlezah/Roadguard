@@ -3,9 +3,10 @@ package io.github.tunlezah.roadguard.parking
 /**
  * What the parking logic currently believes, published by the recorder for Diagnostics.
  *
- * The thresholds behind it have never been measured in a car, so the one useful thing a tester can
- * be given is the live evidence: how much the phone is shaking, how long it has been still, and what
- * last convinced Roadguard the vehicle had moved.
+ * The thresholds behind it are reasoned, not instrumented -- no accelerometer trace from a car was
+ * recorded to set them -- so the one useful thing a tester can be given is the live evidence: how
+ * much the phone is shaking, how long it has been still, and what last convinced Roadguard the
+ * vehicle had moved.
  *
  * @param observing motion data is arriving. Without it the vehicle is never judged still.
  * @param stillForMs how long the vehicle has verifiably been still, while recording.

@@ -8,7 +8,6 @@ package io.github.tunlezah.roadguard.ui.gallery
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -57,7 +56,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.AudioAttributes
@@ -71,6 +69,8 @@ import androidx.media3.ui.compose.state.rememberPlayPauseButtonState
 import io.github.tunlezah.roadguard.R
 import io.github.tunlezah.roadguard.storage.Mp4Inspector
 import io.github.tunlezah.roadguard.storage.Mp4Verdict
+import io.github.tunlezah.roadguard.storage.StorageReconciler
+import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
 import io.github.tunlezah.roadguard.ui.theme.LocalRoadguardStatusColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -108,6 +108,13 @@ import kotlinx.coroutines.withContext
  * below the video carries the trip's track and a way back to its clips. Previous and next step
  * through the trip in playing order without going back to the list.
  *
+ * ### Watching needs no unlock; the rest does
+ *
+ * The player is open over the lock screen, so footage can be checked at the roadside without the
+ * PIN. Removing protection, sharing the clip and opening the trip's track in another app go
+ * through the [LocalUnlockGate] here, at the button, so [onOpenTrack] is only called once the
+ * phone is unlocked. Protecting stays open: it only keeps footage.
+ *
  * @param onOpenSegment replaces this screen with another clip of the same trip.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -124,7 +131,6 @@ fun PlayerScreen(
     val item = remember(segmentId, state) { viewModel.itemFor(segmentId) }
     val position = remember(segmentId, state) { viewModel.positionOf(segmentId) }
     val context = LocalContext.current
-    val status = LocalRoadguardStatusColors.current
 
     Scaffold(
         modifier = modifier,
@@ -153,51 +159,12 @@ fun PlayerScreen(
                 },
                 actions = {
                     item?.let { current ->
-                        IconButton(
-                            onClick = {
-                                if (current.isProtected) {
-                                    viewModel.unprotect(current.segment.id)
-                                } else {
-                                    viewModel.protect(current.segment.id)
-                                }
-                            },
-                        ) {
-                            Icon(
-                                painter = painterResource(
-                                    if (current.isProtected) R.drawable.ic_lock else R.drawable.ic_lock_open,
-                                ),
-                                contentDescription = if (current.isProtected) {
-                                    "Remove protection"
-                                } else {
-                                    "Protect this clip"
-                                },
-                                tint = if (current.isProtected) status.protected else MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                        IconButton(
-                            enabled = current.exists,
-                            onClick = {
-                                runCatching {
-                                    val uri = FileProvider.getUriForFile(
-                                        context,
-                                        "${context.packageName}.fileprovider",
-                                        current.file,
-                                    )
-                                    context.startActivity(
-                                        Intent.createChooser(
-                                            Intent(Intent.ACTION_SEND).apply {
-                                                type = "video/mp4"
-                                                putExtra(Intent.EXTRA_STREAM, uri)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            },
-                                            "Share this clip",
-                                        ),
-                                    )
-                                }
-                            },
-                        ) {
-                            Icon(Icons.Filled.Share, contentDescription = "Share")
-                        }
+                        PlayerActions(
+                            item = current,
+                            onProtect = { viewModel.protect(it) },
+                            onUnprotect = { viewModel.unprotect(it) },
+                            onShare = { shareClip(context, it.file) },
+                        )
                     }
                 },
             )
@@ -279,9 +246,58 @@ fun PlayerScreen(
     }
 }
 
-/** The trip a clip belongs to, with its track and its neighbours. */
+/**
+ * The player's top-bar actions: protect or unprotect, and share.
+ *
+ * Separate from [PlayerScreen] so the lock-screen rule can be tested without a player or a view
+ * model. [onUnprotect] and [onShare] are only called once the [LocalUnlockGate] lets them through;
+ * [onProtect] is called straight away, locked or not.
+ */
 @Composable
-private fun TripContext(
+internal fun PlayerActions(
+    item: GalleryItem,
+    onProtect: (Long) -> Unit,
+    onUnprotect: (Long) -> Unit,
+    onShare: (GalleryItem) -> Unit,
+) {
+    val gate = LocalUnlockGate.current
+    val status = LocalRoadguardStatusColors.current
+    IconButton(
+        onClick = {
+            val id = item.segment.id
+            if (item.isProtected) {
+                gate.runWhenUnlocked { onUnprotect(id) }
+            } else {
+                onProtect(id)
+            }
+        },
+    ) {
+        Icon(
+            painter = painterResource(
+                if (item.isProtected) R.drawable.ic_lock else R.drawable.ic_lock_open,
+            ),
+            contentDescription = if (item.isProtected) {
+                "Remove protection"
+            } else {
+                "Protect this clip"
+            },
+            tint = if (item.isProtected) status.protected else MaterialTheme.colorScheme.onSurface,
+        )
+    }
+    IconButton(
+        enabled = item.exists,
+        onClick = { gate.runWhenUnlocked { onShare(item) } },
+    ) {
+        Icon(Icons.Filled.Share, contentDescription = "Share")
+    }
+}
+
+/**
+ * The trip a clip belongs to, with its track and its neighbours. Opening the track hands it to
+ * another app, so it goes through the [LocalUnlockGate] first.
+ */
+@Composable
+internal fun TripContext(
     position: ClipPosition,
     route: List<Pair<Float, Float>>,
     onOpenTrack: (java.io.File) -> Unit,
@@ -289,6 +305,7 @@ private fun TripContext(
     onOpenSegment: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val gate = LocalUnlockGate.current
     val trip = position.trip
     Column(modifier = modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (trip.trip != null) {
@@ -316,7 +333,7 @@ private fun TripContext(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(
-                            onClick = { trip.trackFile?.let(onOpenTrack) },
+                            onClick = { trip.trackFile?.let { file -> gate.runWhenUnlocked { onOpenTrack(file) } } },
                             enabled = trip.trackFile != null,
                             modifier = Modifier.weight(1f),
                         ) {
@@ -514,6 +531,24 @@ private fun Context.isChangingConfigurations(): Boolean {
     return false
 }
 
+/**
+ * What the player says about a clip that start-up salvage rebuilt, or null for any other clip.
+ *
+ * Salvage marks a rebuilt clip only by its profile label ending in
+ * [StorageReconciler.RECOVERED_SUFFIX]; shown raw, "(recovered)" tells the driver nothing about
+ * what happened or what to trust, so it is said in plain words instead.
+ */
+internal fun recoveredClipNote(profileLabel: String): String? =
+    if (profileLabel.endsWith(StorageReconciler.RECOVERED_SUFFIX)) RECOVERED_CLIP_NOTE else null
+
+/** The profile label without salvage's " (recovered)" mark, which [recoveredClipNote] explains instead. */
+internal fun profileWithoutRecoveredMark(profileLabel: String): String =
+    profileLabel.removeSuffix(StorageReconciler.RECOVERED_SUFFIX)
+
+internal const val RECOVERED_CLIP_NOTE =
+    "Recovered: this clip was cut off before it was finished, and Roadguard rebuilt it. " +
+        "Its timing is approximate."
+
 @Composable
 private fun SegmentDetails(item: GalleryItem, modifier: Modifier = Modifier) {
     val status = LocalRoadguardStatusColors.current
@@ -534,10 +569,17 @@ private fun SegmentDetails(item: GalleryItem, modifier: Modifier = Modifier) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            text = "${segment.sizeBytes / (1024 * 1024)} MB  ·  profile ${segment.profileLabel}",
+            text = "${segment.sizeBytes / (1024 * 1024)} MB  ·  profile ${profileWithoutRecoveredMark(segment.profileLabel)}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        recoveredClipNote(segment.profileLabel)?.let { note ->
+            Text(
+                text = note,
+                style = MaterialTheme.typography.labelMedium,
+                color = status.warning,
+            )
+        }
         if (item.isProtected) {
             Text(
                 text = "Protected" + (segment.protectionReason?.let { " ($it)" } ?: "") +

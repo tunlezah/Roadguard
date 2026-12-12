@@ -34,6 +34,14 @@ data class Settings(
     val recordingZoom: Float = 1.0f,
     val microphoneEnabled: Boolean = false,
 
+    /**
+     * How many bits a second the recording is given. [BitrateSetting.Balanced] is the default
+     * because it is the point where a number plate is still readable in a moving scene and the
+     * loop holds roughly twice what the phone's own bitrate would. See
+     * [io.github.tunlezah.roadguard.capability.RecordingProfileSelector].
+     */
+    val bitrate: BitrateSetting = BitrateSetting.Balanced,
+
     // ── Preview / UI ───────────────────────────────────────────────────────────────
     val previewZoom: PreviewZoom = PreviewZoom.Auto,
     val mapVisible: Boolean = true,
@@ -42,6 +50,13 @@ data class Settings(
     val orientationMode: OrientationMode = OrientationMode.FollowDevice,
     val keepScreenOn: Boolean = true,
     val screenOffDimming: Boolean = true,
+
+    /**
+     * What the screen does while a recording runs and nobody has touched it for a while. The
+     * display is the largest single draw on a phone and the largest single source of heat on a
+     * dashboard; the recording does not need it. A touch always brings the screen back.
+     */
+    val screenSaver: ScreenSaverSetting = ScreenSaverSetting.Dim,
 
     // ── Overlays burned into the recorded video ────────────────────────────────────
     val overlayDateTime: Boolean = true,
@@ -162,6 +177,26 @@ enum class FrameRateSetting(val label: String, val fps: Int?) {
     Fps24("24 fps", 24),
     Fps30("30 fps", 30),
     Fps60("60 fps", 60),
+}
+
+/**
+ * How much storage each second of video is given.
+ *
+ * The figures behind each position live with the profile selector, because they depend on the
+ * resolution and frame rate actually recorded. [DeviceDefault] hands the decision back to the
+ * phone's own encoder profile, which is what Roadguard always did before this setting existed.
+ */
+enum class BitrateSetting(val label: String) {
+    Economy("Longest recording"),
+    Balanced("Balanced (recommended)"),
+    DeviceDefault("Highest detail"),
+}
+
+/** What the screen does during a recording once it has gone untouched for thirty seconds. */
+enum class ScreenSaverSetting(val label: String) {
+    Off("Keep the screen bright"),
+    Dim("Dim after 30 seconds"),
+    Black("Black screen after 30 seconds"),
 }
 
 enum class SegmentLength(val label: String, val seconds: Int) {

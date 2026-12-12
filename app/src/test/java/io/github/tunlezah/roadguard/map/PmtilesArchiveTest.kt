@@ -182,6 +182,36 @@ class PmtilesArchiveTest {
         assertThat(info!!.vectorLayers).isEmpty()
     }
 
+    @Test
+    fun `metadata that inflates past the ceiling is refused, even when it is otherwise valid`() {
+        // Valid JSON naming every required layer, padded with whitespace until it inflates one byte
+        // past the ceiling. Unbounded, this archive would be accepted; gzipped it is about 17 KB.
+        val core = """{"name":"test","vector_layers":[{"id":"earth"},{"id":"roads"},{"id":"water"}]}"""
+        val padding = PmtilesArchive.MAX_INFLATED_METADATA_BYTES + 1 - core.length
+        val metadata = core.dropLast(1) + " ".repeat(padding.toInt()) + "}"
+
+        assertThat(PmtilesArchive.read(archive(metadataOverride = metadata))).isNull()
+        assertThat(PmtilesArchive.rejectionReason(archive(metadataOverride = metadata), required))
+            .isEqualTo("not a readable PMTiles archive")
+    }
+
+    @Test
+    fun `metadata just under the ceiling is still read`() {
+        val core = """{"name":"test","vector_layers":[{"id":"earth"},{"id":"roads"},{"id":"water"}]}"""
+        val padding = PmtilesArchive.MAX_INFLATED_METADATA_BYTES - core.length
+        val metadata = core.dropLast(1) + " ".repeat(padding.toInt()) + "}"
+
+        assertThat(PmtilesArchive.rejectionReason(archive(metadataOverride = metadata), required)).isNull()
+    }
+
+    @Test
+    fun `a metadata offset so large the bounds sum would wrap is ignored safely`() {
+        val info = PmtilesArchive.read(archive(metadataOffsetOverride = Long.MAX_VALUE - 4))
+
+        assertThat(info).isNotNull()
+        assertThat(info!!.vectorLayers).isEmpty()
+    }
+
     // ── Builder ───────────────────────────────────────────────────────────────────────
 
     /**

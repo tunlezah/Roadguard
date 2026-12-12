@@ -12,6 +12,7 @@ import io.github.tunlezah.roadguard.location.LocationEngine
 import io.github.tunlezah.roadguard.map.MapInstallState
 import io.github.tunlezah.roadguard.map.MapRepository
 import io.github.tunlezah.roadguard.power.PowerMonitor
+import io.github.tunlezah.roadguard.recording.BackgroundHealthFacts
 import io.github.tunlezah.roadguard.recording.RecorderStatus
 import io.github.tunlezah.roadguard.recording.RecordingController
 import io.github.tunlezah.roadguard.reminder.LocationReminderMonitor
@@ -22,6 +23,7 @@ import io.github.tunlezah.roadguard.storage.StorageManager
 import io.github.tunlezah.roadguard.storage.Mp4Inspector
 import io.github.tunlezah.roadguard.storage.ReconcileReport
 import io.github.tunlezah.roadguard.storage.StorageState
+import io.github.tunlezah.roadguard.thermal.ThermalPlan
 import io.github.tunlezah.roadguard.thermal.ThermalSignalSource
 import io.github.tunlezah.roadguard.thermal.ThermalSource
 import io.github.tunlezah.roadguard.weather.WeatherRepository
@@ -69,6 +71,7 @@ class DiagnosticsCollector(
                 deviceSection(),
                 cameraSection(),
                 recordingSection(),
+                backgroundSection(),
                 parkingSection(),
                 locationRemindersSection(),
                 thermalSection(),
@@ -288,6 +291,15 @@ class DiagnosticsCollector(
     }
 
     /**
+     * What Android lets Roadguard do off screen. The likeliest explanation for a drive with a hole
+     * in it, so it is shown whether or not anything is wrong. Yes/no facts only: nothing personal.
+     */
+    private fun backgroundSection(): DiagnosticsSection = DiagnosticsSection(
+        "Running in the background",
+        backgroundEntries(BackgroundHealthFacts.read(context)),
+    )
+
+    /**
      * Why the recording has or has not paused for parking. Every threshold behind it is reasoned,
      * not measured, so the live evidence is what makes them tunable on a real phone.
      */
@@ -377,10 +389,7 @@ class DiagnosticsCollector(
                 DiagnosticsEntry("Signals available", source.describeCapability, Provenance.PlatformReported),
                 DiagnosticsEntry(
                     "Active plan",
-                    recordingController.thermalPlan.value.let { plan ->
-                        "quality -${plan.qualityStepDown}, bitrate x${plan.bitrateScale}, " +
-                            "map ${plan.mapRenderBudget.label}, overlay ${yesNo(plan.allowVideoOverlay)}"
-                    },
+                    describeActivePlan(recordingController.thermalPlan.value),
                     Provenance.Inferred,
                 ),
             ),
@@ -481,9 +490,11 @@ class DiagnosticsCollector(
                     ),
                 )
                 add(DiagnosticsEntry("Events recorded", "${events.count()}", Provenance.Measured))
-                val quarantineFiles = storageManager.layout.quarantine
-                    .listFiles { file -> file.isFile }
-                    ?.sortedByDescending { it.lastModified() }.orEmpty()
+                // Listed through the storage manager, so the timestamp markers quarantine keeps
+                // beside some files are not counted as clips, and each time shown is the time the
+                // file has been held since -- the one its two weeks run from.
+                val quarantineFiles = storageManager.quarantinedFiles().sortedByDescending { it.modifiedEpochMs }
+                val quarantineDir = storageManager.layout.quarantine
                 add(
                     DiagnosticsEntry(
                         "Quarantined files",
@@ -500,7 +511,8 @@ class DiagnosticsCollector(
                     add(
                         DiagnosticsEntry(
                             "  Clip ${index + 1}",
-                            "${Mp4Inspector.inspect(file).summary}, ${mib(file.length())}, ${READABLE_STAMP.format(Date(file.lastModified()))}",
+                            "${Mp4Inspector.inspect(File(quarantineDir, file.name)).summary}, ${mib(file.sizeBytes)}, " +
+                                READABLE_STAMP.format(Date(file.modifiedEpochMs)),
                             Provenance.Measured,
                             EntrySeverity.Warning,
                         ),
@@ -804,3 +816,46 @@ class DiagnosticsCollector(
         const val QUARANTINE_LISTING_LIMIT = 20
     }
 }
+
+/**
+ * The "Active plan" line: every mitigation the thermal and power policy can set, in one line.
+ * Pure, so a field the policy gains cannot quietly go missing from the report again.
+ */
+internal fun describeActivePlan(plan: ThermalPlan): String =
+    "quality -${plan.qualityStepDown}, bitrate x${plan.bitrateScale}, " +
+        "map ${plan.mapRenderBudget.label}, overlay ${if (plan.allowVideoOverlay) "yes" else "no"}, " +
+        "dim display ${if (plan.dimDisplay) "yes" else "no"}, " +
+        // "none" is the driver's own segment length, uncapped.
+        "segment cap ${plan.maxSegmentSeconds?.let { "$it s" } ?: "none"}"
+
+/**
+ * The diagnostics rows for [facts]. Pure, so the wording and which rows are warnings are tested.
+ * Battery optimisation is reported here and nowhere else: asking to be exempted needs a permission
+ * Roadguard does not hold, and a foreground camera service is not stopped by it on its own.
+ */
+internal fun backgroundEntries(facts: BackgroundHealthFacts): List<DiagnosticsEntry> = listOf(
+    DiagnosticsEntry(
+        "Background activity",
+        if (facts.backgroundRestricted) "restricted by Android" else "not restricted",
+        severity = if (facts.backgroundRestricted) EntrySeverity.Warning else EntrySeverity.Normal,
+    ),
+    DiagnosticsEntry(
+        "Notifications",
+        if (facts.notificationsEnabled) "allowed" else "off",
+        severity = if (facts.notificationsEnabled) EntrySeverity.Normal else EntrySeverity.Warning,
+    ),
+    DiagnosticsEntry(
+        "Urgent alerts channel",
+        if (facts.urgentChannelEnabled) "on" else "off",
+        severity = if (facts.urgentChannelEnabled) EntrySeverity.Normal else EntrySeverity.Warning,
+    ),
+    DiagnosticsEntry(
+        "Other alerts channel",
+        if (facts.alertsChannelEnabled) "on" else "off",
+        severity = if (facts.alertsChannelEnabled) EntrySeverity.Normal else EntrySeverity.Warning,
+    ),
+    DiagnosticsEntry(
+        "Battery optimisation",
+        if (facts.ignoringBatteryOptimisations) "exempt" else "applies (Android's default)",
+    ),
+)

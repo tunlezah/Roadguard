@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.tunlezah.roadguard.R
+import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
 import io.github.tunlezah.roadguard.ui.theme.LocalRoadguardStatusColors
 import java.io.File
 
@@ -74,6 +75,9 @@ import java.io.File
  * Under the card, every clip row carries the three facts that matter when picking one: when, how
  * long, and whether it is protected. Incident clips also show what triggered them, including the
  * peak g, so a user can tell a real impact from a pothole the detector was unsure about.
+ *
+ * The list is open over the lock screen -- footage can be found and watched without the PIN -- but
+ * nothing on it that destroys footage or sends it out of the app is: see [GalleryContent].
  */
 @Composable
 fun GalleryScreen(
@@ -93,7 +97,7 @@ fun GalleryScreen(
         onProtect = viewModel::protect,
         onUnprotect = viewModel::unprotect,
         onDelete = viewModel::delete,
-        onShareClip = { item -> shareSegment(context, item) },
+        onShareClip = { item -> shareClip(context, item.file) },
         onOpenTrack = { file ->
             when (TrackIntents.open(context, file)) {
                 TrackIntents.Outcome.Opened -> Unit
@@ -112,7 +116,22 @@ fun GalleryScreen(
     )
 }
 
-/** The screen with its state and callbacks made explicit, so it can be composed in a JVM test. */
+/**
+ * The screen with its state and callbacks made explicit, so it can be composed in a JVM test.
+ *
+ * ### What needs an unlock
+ *
+ * This is where the [LocalUnlockGate] is applied, so every callback below is only ever called once
+ * the phone is unlocked or for an action that needs no unlock. Gated: [onUnprotect] (an unprotected
+ * clip is the loop's to delete), [onDelete], [onDeleteUnprotected], and everything that hands a
+ * file to another app -- [onShareClip], [onOpenTrack], [onShareTrack]. Open: browsing, opening a
+ * clip to watch, [onProtect] and [onProtectTrip], which only ever keep footage.
+ *
+ * A delete is asked for twice over: the confirmation only appears after an unlock, and its Delete
+ * button goes through the gate again, because the phone can lock itself while the dialog is up and
+ * a dialog left on screen must not be the way round the PIN. A refused unlock at either point
+ * leaves things as they were -- no dialog, or the same dialog still open.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryContent(
@@ -132,6 +151,7 @@ fun GalleryContent(
     onMessageShown: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val gate = LocalUnlockGate.current
     val snackbarHostState = remember { SnackbarHostState() }
     var pendingDelete by remember { mutableStateOf<GalleryItem?>(null) }
     var pendingTripDelete by remember { mutableStateOf<GalleryTrip?>(null) }
@@ -198,15 +218,15 @@ fun GalleryContent(
                             TripCard(
                                 card = card,
                                 onToggle = { card.tripId?.let(onToggleTrip) },
-                                onOpenTrack = { card.trackFile?.let(onOpenTrack) },
-                                onShareTrack = { card.trackFile?.let(onShareTrack) },
+                                onOpenTrack = { card.trackFile?.let { file -> gate.runWhenUnlocked { onOpenTrack(file) } } },
+                                onShareTrack = { card.trackFile?.let { file -> gate.runWhenUnlocked { onShareTrack(file) } } },
                                 onProtectTrip = { card.tripId?.let(onProtectTrip) },
-                                onDeleteUnprotected = { pendingTripDelete = card },
+                                onDeleteUnprotected = { gate.runWhenUnlocked { pendingTripDelete = card } },
                                 onOpenSegment = onOpenSegment,
                                 onProtect = onProtect,
-                                onUnprotect = onUnprotect,
-                                onShareClip = onShareClip,
-                                onDeleteClip = { pendingDelete = it },
+                                onUnprotect = { id -> gate.runWhenUnlocked { onUnprotect(id) } },
+                                onShareClip = { item -> gate.runWhenUnlocked { onShareClip(item) } },
+                                onDeleteClip = { item -> gate.runWhenUnlocked { pendingDelete = item } },
                                 modifier = Modifier.padding(horizontal = 12.dp),
                             )
                         }
@@ -230,8 +250,10 @@ fun GalleryContent(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onDelete(item.segment.id)
-                        pendingDelete = null
+                        gate.runWhenUnlocked {
+                            onDelete(item.segment.id)
+                            pendingDelete = null
+                        }
                     },
                 ) { Text("Delete") }
             },
@@ -262,8 +284,10 @@ fun GalleryContent(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        card.tripId?.let(onDeleteUnprotected)
-                        pendingTripDelete = null
+                        gate.runWhenUnlocked {
+                            card.tripId?.let(onDeleteUnprotected)
+                            pendingTripDelete = null
+                        }
                     },
                     enabled = count > 0,
                 ) { Text("Delete") }
@@ -739,10 +763,13 @@ private fun EmptyState(filter: GalleryFilter, totalCount: Int, modifier: Modifie
     }
 }
 
-/** Shares one recording through Roadguard's FileProvider, at explicit user request only. */
-private fun shareSegment(context: android.content.Context, item: GalleryItem) {
+/**
+ * Shares one recording through Roadguard's FileProvider, at explicit user request only. Used by
+ * the list and the player alike; both call it only after the unlock gate has let the share through.
+ */
+internal fun shareClip(context: android.content.Context, file: File) {
     runCatching {
-        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", item.file)
+        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
             type = "video/mp4"
             putExtra(android.content.Intent.EXTRA_STREAM, uri)

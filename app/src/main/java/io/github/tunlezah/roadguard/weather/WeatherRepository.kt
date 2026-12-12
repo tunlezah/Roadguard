@@ -77,6 +77,8 @@ class WeatherRepository(
     private var pollJob: Job? = null
     private var lastFetchLatitude: Double? = null
     private var lastFetchLongitude: Double? = null
+    /** Written from the thermal plan's collector and read by the poll loop, on different threads. */
+    @Volatile
     private var refreshIntervalMinutes: Int = DEFAULT_REFRESH_MINUTES
 
     val sourceName: String get() = source.name

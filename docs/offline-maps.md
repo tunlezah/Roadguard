@@ -294,6 +294,6 @@ licence condition, not a courtesy.
 | The `kind` values the style filters on are really present | **Verified** by decoding MVT tiles from the archives (Sydney z14, Wagga z13, Dubbo z12, Albury z6) and counting features per value |
 | Styles are valid JSON with 18 layers, asset-relative glyphs and sprites, and the source-layer set the installer enforces | **Verified** — `MapAssetTest`, 12 JVM tests, reading the shipped assets |
 | A wrong-schema, raster, truncated, or too-coarse archive is rejected with a stated reason | **Verified** — `PmtilesArchiveTest`, 18 JVM tests |
-| The style renders acceptably on a Mali-G57 MP1 | **Not verified.** No device was available. The 18-layer budget is reasoning about draw calls, not a measured frame rate |
+| The style renders acceptably on a Mali-G57 MP1 | **No recorded measurement.** The 18-layer budget is reasoning about draw calls, not a measured frame rate |
 | Install/resume/cancel/corruption paths behave as described | **Implemented and reviewed; the verification step is now unit tested, the rest is not.** The download and install paths need a real filesystem and network — an instrumentation test, see `docs/testing.md` |
-| The map renders on a phone after a real download | **Not verified.** No device was available. The archives, the schema match and the style are all verified independently; nothing has drawn a pixel |
+| The map renders on a phone after a real download | **No recorded test result.** The archives, the schema match and the style are all verified independently; no test of the map rendering on a phone after a real download has been written down |

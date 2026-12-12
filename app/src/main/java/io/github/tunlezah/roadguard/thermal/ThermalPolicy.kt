@@ -12,9 +12,9 @@ import kotlin.math.max
  *
  *  1. **Recording reliability wins.** Recording is never stopped for heat. Even at
  *     [ThermalLevel.Critical] the plan keeps recording, just cheaply.
- *  2. **Spend the cheapest thing first.** The display, the map and the preview are shed
- *     before recording quality is touched, because they cost real power and contribute
- *     nothing to the evidence.
+ *  2. **Spend the cheapest thing first.** The display and the map are shed before recording
+ *     quality is touched, because they cost real power and contribute nothing to the evidence.
+ *     Within recording quality, resolution is given up last (see [planFor]).
  *  3. **Never flap.** Escalation is immediate (heat is a real risk) but de-escalation needs
  *     the cooler reading to persist for [DEESCALATE_HOLD_MS], so the recorder is not
  *     rebinding its camera every 30 seconds.
@@ -150,11 +150,23 @@ class ThermalPolicy(
         /** How long a cooler reading must persist before Roadguard relaxes a mitigation. */
         const val DEESCALATE_HOLD_MS = 90_000L
 
-        /** The mitigation ladder. */
+        /** Longest clip at [ThermalLevel.Critical]; see [ThermalPlan.maxSegmentSeconds]. */
+        const val CRITICAL_MAX_SEGMENT_SECONDS = 60
+
+        /**
+         * The mitigation ladder.
+         *
+         * Each rung gives up the cheapest thing still left, judged by what it is worth as
+         * evidence. The screen goes first, at [ThermalLevel.Elevated], because it costs real power
+         * and records nothing. Resolution goes last, at [ThermalLevel.Critical] only, because it is
+         * what makes a number plate readable: at [ThermalLevel.High] the phone keeps its resolution
+         * and pays with frame rate, bitrate and the burned-in overlay instead. The overlay adds a
+         * GPU pass to every frame, and losing it costs a timestamp drawn on the picture, not detail
+         * in the picture.
+         */
         fun planFor(level: ThermalLevel): ThermalPlan = when (level) {
             ThermalLevel.Normal -> ThermalPlan(
                 level = level,
-                previewFrameRateCap = null,
                 mapRenderBudget = MapRenderBudget.Full,
                 allowVideoOverlay = true,
                 allowSecondCamera = true,
@@ -166,15 +178,14 @@ class ThermalPolicy(
                 frameRateCap = null,
                 bitrateScale = 1.0f,
                 reduceUiAnimation = false,
-                detachPreviewWhenHidden = true,
                 warnUser = false,
                 userMessage = null,
             )
 
-            // Shed optional work only. Recording quality is untouched, per the specification.
+            // Shed optional work and dim the screen. Recording quality is untouched, per the
+            // specification.
             ThermalLevel.Elevated -> ThermalPlan(
                 level = level,
-                previewFrameRateCap = 24,
                 mapRenderBudget = MapRenderBudget.Reduced,
                 allowVideoOverlay = true,
                 allowSecondCamera = false,
@@ -186,34 +197,34 @@ class ThermalPolicy(
                 frameRateCap = null,
                 bitrateScale = 1.0f,
                 reduceUiAnimation = true,
-                detachPreviewWhenHidden = true,
                 warnUser = false,
                 userMessage = null,
+                dimDisplay = true,
             )
 
+            // Reduce what each frame costs, but keep every pixel of it.
             ThermalLevel.High -> ThermalPlan(
                 level = level,
-                previewFrameRateCap = 15,
                 mapRenderBudget = MapRenderBudget.Frozen,
-                allowVideoOverlay = true,
+                allowVideoOverlay = false,
                 allowSecondCamera = false,
                 allowStabilisation = false,
                 allowNightAssist = false,
                 locationIntervalMs = 2_000L,
                 weatherRefreshMinutes = 60,
-                qualityStepDown = 1,
-                frameRateCap = 30,
+                qualityStepDown = 0,
+                frameRateCap = 24,
                 bitrateScale = 0.85f,
                 reduceUiAnimation = true,
-                detachPreviewWhenHidden = true,
                 warnUser = true,
-                userMessage = "Device is hot. Roadguard has reduced recording quality and paused the map to keep recording.",
+                userMessage = "Device is hot. To keep recording at full resolution, Roadguard has dimmed the screen, paused the map, turned off the burned-in overlay and lowered the frame rate.",
+                dimDisplay = true,
             )
 
-            // Keep a valid recording. Everything else goes.
+            // Keep a valid recording. Everything else goes, and clips are kept short so that a
+            // thermal shutdown loses at most a minute.
             ThermalLevel.Critical -> ThermalPlan(
                 level = level,
-                previewFrameRateCap = 10,
                 mapRenderBudget = MapRenderBudget.Disabled,
                 allowVideoOverlay = false,
                 allowSecondCamera = false,
@@ -225,9 +236,10 @@ class ThermalPolicy(
                 frameRateCap = 24,
                 bitrateScale = 0.70f,
                 reduceUiAnimation = true,
-                detachPreviewWhenHidden = true,
                 warnUser = true,
-                userMessage = "Device is very hot. Roadguard is recording at the lowest quality it can and has turned off the map, overlays and preview to stay running. Improve airflow or shade the phone.",
+                userMessage = "Device is very hot. Roadguard is recording at reduced resolution in one-minute clips and has turned off the map and overlays to stay running. Improve airflow or shade the phone.",
+                dimDisplay = true,
+                maxSegmentSeconds = CRITICAL_MAX_SEGMENT_SECONDS,
             )
         }
     }

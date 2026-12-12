@@ -23,15 +23,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.tunlezah.roadguard.R
 import io.github.tunlezah.roadguard.camera.PreviewFitResult
 import io.github.tunlezah.roadguard.recording.RecorderStatus
+import io.github.tunlezah.roadguard.recording.RecordingNotifications
 import io.github.tunlezah.roadguard.reminder.ReminderStatus
 import io.github.tunlezah.roadguard.storage.StorageState
 import io.github.tunlezah.roadguard.thermal.ThermalLevel
@@ -39,6 +45,7 @@ import io.github.tunlezah.roadguard.ui.components.RecordingDot
 import io.github.tunlezah.roadguard.ui.components.StatusChip
 import io.github.tunlezah.roadguard.ui.components.gpsIconFor
 import io.github.tunlezah.roadguard.ui.components.thermalIconFor
+import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
 import io.github.tunlezah.roadguard.ui.theme.LocalRoadguardStatusColors
 
 /**
@@ -188,7 +195,22 @@ private fun RecordingStatusChip(state: MainUiState) {
  *
  * Shown only while the chime is actually repeating -- parked at one of the driver's places, not yet
  * silenced -- and gone the moment the car moves or the reminder is silenced. Tapping the text opens
- * the reminder places.
+ * the reminder places (through the unlock gate, like every other way in to them).
+ *
+ * ### Over the lock screen
+ *
+ * The place's name ("Home") tells whoever holds a locked phone whose car this is and where they
+ * live, so while locked the banner says only that the car is parked at a reminder place.
+ *
+ * The banner treats itself as locked while the activity is paused, and otherwise asks the gate
+ * each time it composes. Paused covers the dangerous moment: a screen that goes dark pauses the
+ * activity, so the name is gone before the lock screen comes up. On resume the paused flag clears
+ * and the banner recomposes, reading the gate afresh: unlocked shows the name, locked keeps the
+ * generic text. The lock state itself is not observable by Compose, so an unlock done over the
+ * running screen (no pause, no resume) shows the name at the banner's next recomposition -- in
+ * practice the next change to its reminder status, which each chime makes by carrying a new
+ * time -- and until then the text stays generic, which is the safe direction. A lock that happens
+ * without the screen going dark is likewise picked up at the next recomposition.
  */
 @Composable
 fun ParkedReminderBanner(
@@ -198,6 +220,15 @@ fun ParkedReminderBanner(
     modifier: Modifier = Modifier,
 ) {
     val reminding = reminder as? ReminderStatus.Reminding ?: return
+    val gate = LocalUnlockGate.current
+    // Only "paused": the lock state is read below, afresh at every composition, so a resume that
+    // found the phone locked cannot latch the generic text after the driver unlocks.
+    var paused by remember(gate) { mutableStateOf(true) }
+    LifecycleResumeEffect(gate) {
+        paused = false
+        onPauseOrDispose { paused = true }
+    }
+    val locked = paused || gate.isLocked()
     Row(
         modifier = modifier
             .background(MaterialTheme.colorScheme.secondaryContainer)
@@ -212,12 +243,58 @@ fun ParkedReminderBanner(
             modifier = Modifier.size(20.dp),
         )
         Text(
-            text = "Parked at ${reminding.match.location.name}. Switch Roadguard off if you have finished driving.",
+            text = parkedReminderText(placeName = reminding.match.location.name, locked = locked),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
             modifier = Modifier.weight(1f).clickable(onClick = onOpen),
         )
         FilledTonalButton(onClick = onSilence) { Text("Silence") }
+    }
+}
+
+/**
+ * The parked-reminder banner's text: the place's name when the phone is unlocked, and the same
+ * generic wording the notification uses when it is locked.
+ */
+internal fun parkedReminderText(placeName: String, locked: Boolean): String {
+    val where = if (locked) RecordingNotifications.PUBLIC_PLACE_PHRASE else "Parked at $placeName"
+    return "$where. Switch Roadguard off if you have finished driving."
+}
+
+/**
+ * What heat has made Roadguard give up, in words.
+ *
+ * Shown only while the thermal plan asks for the driver to be warned. It is not dismissible: it
+ * describes the state the recorder is in right now and goes away by itself when the phone cools.
+ * Plain text and no action, because there is nothing to press -- the remedy is shade and airflow.
+ */
+@Composable
+fun ThermalWarningBanner(
+    message: String?,
+    level: ThermalLevel,
+    modifier: Modifier = Modifier,
+) {
+    if (message.isNullOrBlank()) return
+    val status = LocalRoadguardStatusColors.current
+    Row(
+        modifier = modifier
+            .background(status.warning)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            painter = painterResource(thermalIconFor(level)),
+            contentDescription = null,
+            tint = status.onWarning,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = status.onWarning,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
