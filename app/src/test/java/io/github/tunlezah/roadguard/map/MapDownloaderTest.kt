@@ -85,7 +85,7 @@ class MapDownloaderTest {
     @Test(timeout = 60_000)
     fun `a download one byte over the ceiling is cut off and its partial deleted`() = runBlocking {
         // No Content-Length: only the running count can stop this.
-        val server = FakeServer(fileBytes = ceiling + 1, announceLength = false)
+        val server = FakeServer(fileBytes = ceiling + 1, announceLength = false, etag = "\"v1\"")
         val target = target()
 
         val result = MapDownloader(server.client()).download(url, target, expectedSize = published)
@@ -94,6 +94,7 @@ class MapDownloaderTest {
         assertThat(result.exceptionOrNull()!!.message).contains("ceiling")
         assertThat(server.bytesPulled).isAtMost(ceiling + READ_CHUNK)
         assertThat(partialOf(target).exists()).isFalse()
+        assertThat(validatorOf(target).exists()).isFalse()
     }
 
     @Test(timeout = 60_000)
@@ -199,7 +200,7 @@ class MapDownloaderTest {
 
     @Test
     fun `a pinned checksum is still verified, and a mismatch deletes the partial`() = runBlocking {
-        val server = FakeServer(fileBytes = published, announceLength = true)
+        val server = FakeServer(fileBytes = published, announceLength = true, etag = "\"v1\"")
         val target = target()
 
         val wrong = MapDownloader(server.client())
@@ -207,6 +208,7 @@ class MapDownloaderTest {
         assertThat(wrong.isFailure).isTrue()
         assertThat(wrong.exceptionOrNull()!!.message).contains("checksum mismatch")
         assertThat(partialOf(target).exists()).isFalse()
+        assertThat(validatorOf(target).exists()).isFalse()
 
         val right = MapDownloader(server.client())
             .download(url, target, expectedSha256 = sha256OfPattern(published), expectedSize = published)
@@ -239,46 +241,338 @@ class MapDownloaderTest {
         assertThat(MapInstaller.isShortOfPublished(published * 3, published)).isFalse()
     }
 
+    // ── A finished part, and a 416 ────────────────────────────────────────────────────
+
+    @Test
+    fun `a complete leftover part answered 416 is returned without downloading again`() = runBlocking {
+        val target = target()
+        partialOf(target).writeBytes(patternBytes(published.toInt()))
+        val server = FakeServer(fileBytes = published, announceLength = true, honourRange = true)
+
+        val result = MapDownloader(server.client()).download(url, target, expectedSize = published)
+
+        assertThat(result.isSuccess).isTrue()
+        assertThat(result.getOrThrow().length()).isEqualTo(published)
+        assertThat(server.rangeHeaders).containsExactly("bytes=$published-")
+        assertThat(server.bytesPulled).isEqualTo(0L)
+    }
+
+    @Test
+    fun `a complete leftover part answered 416 still has a pinned checksum checked`() = runBlocking {
+        val target = target()
+        partialOf(target).writeBytes(patternBytes(published.toInt()))
+        validatorOf(target).writeText("\"v1\"")
+        val server = FakeServer(fileBytes = published, announceLength = true, honourRange = true, etag = "\"v1\"")
+
+        val right = MapDownloader(server.client())
+            .download(url, target, expectedSha256 = sha256OfPattern(published), expectedSize = published)
+        assertThat(right.isSuccess).isTrue()
+        assertThat(server.bytesPulled).isEqualTo(0L)
+        // Handed on: no validator is left behind.
+        assertThat(validatorOf(target).exists()).isFalse()
+
+        validatorOf(target).writeText("\"v1\"")
+        val wrong = MapDownloader(server.client())
+            .download(url, target, expectedSha256 = "00".repeat(32), expectedSize = published)
+        assertThat(wrong.isFailure).isTrue()
+        assertThat(wrong.exceptionOrNull()!!.message).contains("checksum mismatch")
+        assertThat(partialOf(target).exists()).isFalse()
+        assertThat(validatorOf(target).exists()).isFalse()
+        assertThat(server.bytesPulled).isEqualTo(0L)
+    }
+
+    @Test
+    fun `with no published size a leftover part answered 416 is the finished download`() = runBlocking {
+        val target = target()
+        partialOf(target).writeBytes(patternBytes(1_000))
+        val server = FakeServer(fileBytes = 1_000, announceLength = true, honourRange = true)
+
+        val result = MapDownloader(server.client()).download(url, target, expectedSize = null)
+
+        assertThat(result.isSuccess).isTrue()
+        assertThat(result.getOrThrow().length()).isEqualTo(1_000L)
+        assertThat(server.bytesPulled).isEqualTo(0L)
+    }
+
+    @Test
+    fun `a short part answered 416 is discarded and the whole file downloaded once`() = runBlocking {
+        val target = target()
+        partialOf(target).writeBytes(ByteArray(100_000))
+        validatorOf(target).writeText("\"old\"")
+        val server = FakeServer(fileBytes = published, announceLength = true, honourRange = true, refuseRanges = true)
+
+        val result = MapDownloader(server.client())
+            .download(url, target, expectedSha256 = sha256OfPattern(published), expectedSize = published)
+
+        assertThat(result.isSuccess).isTrue()
+        assertThat(server.rangeHeaders).containsExactly("bytes=100000-", null).inOrder()
+        assertThat(server.ifRangeHeaders).containsExactly("\"old\"", null).inOrder()
+        assertThat(server.bytesPulled).isEqualTo(published)
+        assertThat(validatorOf(target).exists()).isFalse()
+    }
+
+    @Test
+    fun `a 416 on the fresh attempt is reported, with no second restart`() = runBlocking {
+        val target = target()
+        partialOf(target).writeBytes(ByteArray(100_000))
+        val server = FakeServer(fileBytes = published, announceLength = true, alwaysStatus = 416)
+
+        val result = MapDownloader(server.client()).download(url, target, expectedSize = published)
+
+        assertThat(result.isFailure).isTrue()
+        assertThat((result.exceptionOrNull() as MapDownloader.MapHttpException).statusCode).isEqualTo(416)
+        assertThat(server.rangeHeaders).containsExactly("bytes=100000-", null).inOrder()
+    }
+
+    @Test
+    fun `a 416 with no part is the HTTP error as before`() = runBlocking<Unit> {
+        val server = FakeServer(fileBytes = published, announceLength = true, alwaysStatus = 416)
+
+        val result = MapDownloader(server.client()).download(url, target(), expectedSize = published)
+
+        assertThat(result.isFailure).isTrue()
+        assertThat((result.exceptionOrNull() as MapDownloader.MapHttpException).statusCode).isEqualTo(416)
+        assertThat(server.rangeHeaders).containsExactly(null)
+    }
+
+    // ── Validators: no splicing a new file onto an old part ───────────────────────────
+
+    @Test
+    fun `a resume with the same validator is appended to the part`() = runBlocking {
+        val cutAt = 200_000L
+        val server = FakeServer(fileBytes = published, announceLength = false, honourRange = true, endAt = cutAt, etag = "\"v1\"")
+        val target = target()
+
+        assertThat(MapDownloader(server.client()).download(url, target, expectedSize = published).isFailure).isTrue()
+        assertThat(validatorOf(target).readText()).isEqualTo("\"v1\"")
+
+        server.endAt = null
+        val result = MapDownloader(server.client())
+            .download(url, target, expectedSha256 = sha256OfPattern(published), expectedSize = published)
+
+        assertThat(result.isSuccess).isTrue()
+        assertThat(server.rangeHeaders).containsExactly(null, "bytes=$cutAt-").inOrder()
+        assertThat(server.ifRangeHeaders).containsExactly(null, "\"v1\"").inOrder()
+        assertThat(server.bytesPulled).isEqualTo(published)
+        assertThat(validatorOf(target).exists()).isFalse()
+    }
+
+    @Test
+    fun `a republished file replaces the part whole, and its validator replaces the saved one`() = runBlocking {
+        val cutAt = 200_000L
+        val server = FakeServer(fileBytes = published, announceLength = false, honourRange = true, endAt = cutAt, etag = "\"v1\"")
+        val target = target()
+        assertThat(MapDownloader(server.client()).download(url, target, expectedSize = published).isFailure).isTrue()
+
+        // Republished: different bytes, a new ETag. This attempt is cut short too, so what was
+        // saved can be looked at.
+        server.seed = 7
+        server.etag = "\"v2\""
+        val second = MapDownloader(server.client()).download(url, target, expectedSize = published)
+
+        assertThat(second.isFailure).isTrue()
+        assertThat(server.ifRangeHeaders.last()).isEqualTo("\"v1\"")
+        assertThat(validatorOf(target).readText()).isEqualTo("\"v2\"")
+        assertThat(partialOf(target).readBytes()).isEqualTo(patternBytes(cutAt.toInt(), seed = 7))
+
+        server.endAt = null
+        val third = MapDownloader(server.client())
+            .download(url, target, expectedSha256 = sha256OfPattern(published, seed = 7), expectedSize = published)
+
+        assertThat(third.isSuccess).isTrue()
+        assertThat(server.ifRangeHeaders.last()).isEqualTo("\"v2\"")
+        assertThat(server.rangeHeaders.last()).isEqualTo("bytes=$cutAt-")
+    }
+
+    @Test
+    fun `a weak ETag falls back to Last-Modified`() = runBlocking {
+        val date = "Tue, 01 Dec 2026 10:00:00 GMT"
+        val server = FakeServer(
+            fileBytes = published, announceLength = false, honourRange = true, endAt = 200_000,
+            etag = "W/\"v1\"", lastModified = date,
+        )
+        val target = target()
+
+        MapDownloader(server.client()).download(url, target, expectedSize = published)
+        assertThat(validatorOf(target).readText()).isEqualTo(date)
+
+        server.endAt = null
+        val result = MapDownloader(server.client()).download(url, target, expectedSize = published)
+
+        assertThat(result.isSuccess).isTrue()
+        assertThat(server.ifRangeHeaders.last()).isEqualTo(date)
+        assertThat(server.bytesPulled).isEqualTo(published)
+    }
+
+    @Test
+    fun `with neither validator a resume sends no If-Range`() = runBlocking {
+        val server = FakeServer(
+            fileBytes = published, announceLength = false, honourRange = true, endAt = 200_000, etag = "W/\"v1\"",
+        )
+        val target = target()
+
+        MapDownloader(server.client()).download(url, target, expectedSize = published)
+        assertThat(validatorOf(target).exists()).isFalse()
+
+        server.endAt = null
+        val result = MapDownloader(server.client()).download(url, target, expectedSize = published)
+
+        assertThat(result.isSuccess).isTrue()
+        assertThat(server.rangeHeaders.last()).isEqualTo("bytes=200000-")
+        assertThat(server.ifRangeHeaders.last()).isNull()
+    }
+
+    @Test
+    fun `a part with no validator file resumes with a plain Range, as before`() = runBlocking<Unit> {
+        val target = target()
+        partialOf(target).writeBytes(patternBytes(200_000))
+        val server = FakeServer(fileBytes = published, announceLength = true, honourRange = true, etag = "\"v1\"")
+
+        val result = MapDownloader(server.client())
+            .download(url, target, expectedSha256 = sha256OfPattern(published), expectedSize = published)
+
+        assertThat(result.isSuccess).isTrue()
+        assertThat(server.rangeHeaders).containsExactly("bytes=200000-")
+        assertThat(server.ifRangeHeaders).containsExactly(null)
+    }
+
+    @Test
+    fun `the validator goes with the part when the server ignores the Range`() = runBlocking {
+        val target = target()
+        partialOf(target).writeBytes(patternBytes(200_000))
+        validatorOf(target).writeText("\"v1\"")
+        // No Range support and no validator: the part is discarded, and so is its validator.
+        val server = FakeServer(fileBytes = published, announceLength = false, endAt = 150_000)
+
+        val result = MapDownloader(server.client()).download(url, target, expectedSize = published)
+
+        assertThat(result.isFailure).isTrue()
+        assertThat(partialOf(target).length()).isEqualTo(150_000L)
+        assertThat(validatorOf(target).exists()).isFalse()
+    }
+
+    @Test
+    fun `the validator goes with the part when the announced total passes the ceiling`() = runBlocking {
+        val target = target()
+        partialOf(target).writeBytes(patternBytes(200_000))
+        validatorOf(target).writeText("\"v1\"")
+        val server = FakeServer(
+            fileBytes = published, announceLength = true, announcedLength = ceiling, honourRange = true, etag = "\"v1\"",
+        )
+
+        val result = MapDownloader(server.client()).download(url, target, expectedSize = published)
+
+        assertThat(result.isFailure).isTrue()
+        assertThat(partialOf(target).exists()).isFalse()
+        assertThat(validatorOf(target).exists()).isFalse()
+    }
+
+    @Test
+    fun `the validator goes with a stale part above the ceiling, and with discardPartial`() = runBlocking {
+        val target = target()
+        RandomAccessFile(partialOf(target), "rw").use { it.setLength(ceiling + 1) }
+        validatorOf(target).writeText("\"v1\"")
+        // Fails after the stale part is gone, so what is left can be inspected.
+        val server = FakeServer(fileBytes = published, announceLength = true, alwaysStatus = 500)
+
+        val result = MapDownloader(server.client()).download(url, target, expectedSize = published)
+
+        assertThat(result.isFailure).isTrue()
+        assertThat(server.rangeHeaders).containsExactly(null)
+        assertThat(partialOf(target).exists()).isFalse()
+        assertThat(validatorOf(target).exists()).isFalse()
+
+        partialOf(target).writeBytes(ByteArray(10))
+        validatorOf(target).writeText("\"v1\"")
+        MapDownloader(server.client()).discardPartial(target)
+        assertThat(partialOf(target).exists()).isFalse()
+        assertThat(validatorOf(target).exists()).isFalse()
+    }
+
+    @Test
+    fun `strong validator choice`() {
+        assertThat(MapDownloader.strongValidatorOf("\"a\"", "date")).isEqualTo("\"a\"")
+        assertThat(MapDownloader.strongValidatorOf("W/\"a\"", "date")).isEqualTo("date")
+        assertThat(MapDownloader.strongValidatorOf("W/\"a\"", null)).isNull()
+        assertThat(MapDownloader.strongValidatorOf(null, null)).isNull()
+        assertThat(MapDownloader.strongValidatorOf(" ", " ")).isNull()
+    }
+
     // ── Fixtures ──────────────────────────────────────────────────────────────────────
 
     private fun target(): File = File(folder.newFolder(), "au-all.pmtiles")
 
     private fun partialOf(target: File) = File(target.parentFile, target.name + MapDownloader.PART_SUFFIX)
 
+    private fun validatorOf(target: File) =
+        File(target.parentFile, target.name + MapDownloader.PART_SUFFIX + MapDownloader.VALIDATOR_SUFFIX)
+
+    private fun patternBytes(length: Int, seed: Int = 0) = ByteArray(length) { ((it + seed) % 251).toByte() }
+
     /**
-     * Serves a file of [fileBytes] bytes of a repeating pattern (byte i is i mod 251).
+     * Serves a file of [fileBytes] bytes of a repeating pattern (byte i is (i + [seed]) mod 251).
      *
      * With [announceLength] the response carries a Content-Length of [announcedLength] (by default
      * the true length of what is sent). With [honourRange] a `Range: bytes=N-` request is answered
-     * 206 from offset N; otherwise every request is answered 200 from zero. When [endAt] is set
-     * the body ends cleanly at that offset of the file, like a connection closed early.
+     * 206 from offset N, or 416 when N is at or past the end; otherwise every request is answered
+     * 200 from zero. An `If-Range` that does not match the file's current validator gets the whole
+     * file (200), as HTTP specifies. When [endAt] is set the body ends cleanly at that offset of
+     * the file, like a connection closed early. [refuseRanges] answers every Range request 416;
+     * [alwaysStatus] answers every request with that status and no body.
+     *
+     * [seed], [etag] and [lastModified] can be changed between calls to model a republished file.
      */
     private class FakeServer(
-        private val fileBytes: Long,
+        @Volatile var fileBytes: Long,
         private val announceLength: Boolean,
         private val announcedLength: Long? = null,
         private val honourRange: Boolean = false,
         @Volatile var endAt: Long? = null,
+        @Volatile var seed: Int = 0,
+        @Volatile var etag: String? = null,
+        @Volatile var lastModified: String? = null,
+        @Volatile var refuseRanges: Boolean = false,
+        @Volatile var alwaysStatus: Int? = null,
     ) {
         @Volatile var bytesPulled = 0L
         val rangeHeaders = mutableListOf<String?>()
+        val ifRangeHeaders = mutableListOf<String?>()
+
+        /** What an If-Range must equal for a Range to be honoured: a strong ETag, else the date. */
+        private fun currentValidator(): String? =
+            etag?.takeIf { !it.startsWith("W/") } ?: lastModified
+
+        private fun empty(chain: Interceptor.Chain, code: Int): Response = Response.Builder()
+            .request(chain.request())
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message("Status $code")
+            .body(Buffer().asResponseBody(null, 0))
+            .build()
 
         fun client(): OkHttpClient = OkHttpClient.Builder()
             .addInterceptor(Interceptor { chain ->
                 val range = chain.request().header("Range")
+                val ifRange = chain.request().header("If-Range")
                 rangeHeaders += range
-                val from = if (honourRange && range != null) {
+                ifRangeHeaders += ifRange
+                alwaysStatus?.let { return@Interceptor empty(chain, it) }
+                if (range != null && refuseRanges) return@Interceptor empty(chain, 416)
+                val validatorMatches = ifRange == null || ifRange == currentValidator()
+                val from = if (honourRange && range != null && validatorMatches) {
                     range.removePrefix("bytes=").removeSuffix("-").toLong()
                 } else {
                     0L
                 }
+                if (from > 0 && from >= fileBytes) return@Interceptor empty(chain, 416)
                 val until = minOf(fileBytes, endAt ?: Long.MAX_VALUE)
+                val phase = seed
                 val source = object : Source {
                     private var position = from
                     override fun read(sink: Buffer, byteCount: Long): Long {
                         if (position >= until) return -1
                         val n = minOf(byteCount, until - position, READ_CHUNK).toInt()
-                        val start = (position % 251).toInt()
+                        val start = ((position + phase) % 251).toInt()
                         sink.write(PATTERN, start, n)
                         position += n
                         bytesPulled += n
@@ -294,15 +588,19 @@ class MapDownloaderTest {
                     .protocol(Protocol.HTTP_1_1)
                     .code(if (partial) 206 else 200)
                     .message(if (partial) "Partial Content" else "OK")
+                    .apply {
+                        etag?.let { header("ETag", it) }
+                        lastModified?.let { header("Last-Modified", it) }
+                    }
                     .body(source.buffer().asResponseBody(null, length))
                     .build()
             })
             .build()
     }
 
-    private fun sha256OfPattern(length: Long): String {
+    private fun sha256OfPattern(length: Long, seed: Int = 0): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        for (i in 0 until length) digest.update(((i % 251).toInt()).toByte())
+        for (i in 0 until length) digest.update((((i + seed) % 251).toInt()).toByte())
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
