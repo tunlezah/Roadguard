@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
@@ -46,6 +48,11 @@ class StorageManager(
      * tests can play a volume that refuses, which is what [quarantine]'s marker is for.
      */
     private val setModifiedTime: (File, Long) -> Boolean = { file, epochMs -> file.setLastModified(epochMs) },
+    /**
+     * Held by [pruneEmptyTrips] and by a recording opening its trip; see [withTripLock]. A
+     * parameter so tests can see a second caller arrive while it is held.
+     */
+    private val tripLock: Mutex = Mutex(),
 ) {
     private val _assessment = MutableStateFlow<StorageAssessment?>(null)
     val assessment: StateFlow<StorageAssessment?> = _assessment.asStateFlow()
@@ -59,6 +66,19 @@ class StorageManager(
      */
     @Volatile
     var activeTripId: Long? = null
+
+    /**
+     * Runs [block] while no empty trip can be pruned.
+     *
+     * Opening a trip reads or inserts its row and only then sets [activeTripId]. In between, the
+     * trip is neither active nor owning a clip, and a prune in that moment -- the start-up salvage
+     * runs while a recording starts, and the loop prunes as it deletes -- would delete it and its
+     * track, leaving the recorder with a trip that has no row. Both hold this lock, so a prune
+     * sees the trip either before it was opened or once it is active.
+     *
+     * Not re-entrant: [block] must not call [pruneEmptyTrips] or this function.
+     */
+    suspend fun <T> withTripLock(block: suspend () -> T): T = tripLock.withLock { block() }
 
     @Volatile
     var layout: StorageLayout = initialLayout ?: StorageLayout.forVolume(context, null)
@@ -458,21 +478,24 @@ class StorageManager(
      * Deletes every trip in [tripIds] that has no clips left, together with its GPX track.
      *
      * The rule is the product owner's: a track lives exactly as long as the footage it belongs
-     * to. The trip being recorded is never a candidate, however many clips it has.
+     * to. The trip being recorded is never a candidate, however many clips it has, and the whole
+     * pass holds [withTripLock] so a trip being opened is not mistaken for an empty one.
      *
      * @return how many trips were removed.
      */
     suspend fun pruneEmptyTrips(tripIds: Collection<Long>): Int = withContext(Dispatchers.IO) {
-        var pruned = 0
-        for (tripId in tripIds.toSet()) {
-            if (tripId == activeTripId) continue
-            if (segments.countForTrip(tripId) > 0) continue
-            val trip = trips.byId(tripId) ?: continue
-            trip.trackFileName?.let { deleteTrack(it) }
-            trips.deleteById(tripId)
-            pruned++
+        withTripLock {
+            var pruned = 0
+            for (tripId in tripIds.toSet()) {
+                if (tripId == activeTripId) continue
+                if (segments.countForTrip(tripId) > 0) continue
+                val trip = trips.byId(tripId) ?: continue
+                trip.trackFileName?.let { deleteTrack(it) }
+                trips.deleteById(tripId)
+                pruned++
+            }
+            pruned
         }
-        pruned
     }
 
     /** Creates the file for a trip's GPX track. Never overwrites an existing file. */
