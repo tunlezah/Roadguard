@@ -218,4 +218,32 @@ class RecordingNotificationContentTest {
         val withStale = RecordingNotifications.contentFor(recording, null, ReminderStatus.Reminding(match, 0L))
         assertThat(withStale).isEqualTo(content(recording))
     }
+
+    // ── Lock screen ───────────────────────────────────────────────────────────────────
+
+    @Test
+    fun `the lock-screen version never names the reminder place, and the private one still does`() {
+        val parked = RecordingUiState(status = RecorderStatus.Parked)
+        val statuses = listOf(
+            ReminderStatus.Reminding(match, lastChimeAtMs = 0L),
+            ReminderStatus.Silenced(match),
+        )
+        for (reminder in statuses) {
+            val content = RecordingNotifications.contentFor(parked, "1 MB of 2 MB", reminder)
+            assertWithMessage(reminder.toString()).that(content.publicText).doesNotContain(home.name)
+            assertWithMessage(reminder.toString()).that(content.publicText)
+                .contains(RecordingNotifications.PUBLIC_PLACE_PHRASE)
+            assertWithMessage(reminder.toString()).that(content.text).contains("Parked at ${home.name}")
+            // Everything else is the same on the lock screen, the storage line included.
+            assertWithMessage(reminder.toString()).that(content.publicText).contains("1 MB of 2 MB")
+        }
+    }
+
+    @Test
+    fun `without a reminder the lock-screen text is the full text`() {
+        for (status in RecorderStatus.entries) {
+            val content = content(RecordingUiState(status = status, profile = profile(), batterySafe = true), "1 MB of 2 MB")
+            assertWithMessage(status.name).that(content.publicText).isEqualTo(content.text)
+        }
+    }
 }

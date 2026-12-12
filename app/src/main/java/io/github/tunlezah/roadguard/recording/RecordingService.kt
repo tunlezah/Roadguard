@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -19,7 +20,9 @@ import androidx.lifecycle.lifecycleScope
 import io.github.tunlezah.roadguard.core.RoadguardContainer
 import io.github.tunlezah.roadguard.reminder.ReminderStatus
 import io.github.tunlezah.roadguard.storage.StorageAssessment
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -59,6 +62,16 @@ import kotlinx.coroutines.launch
  * awake with the screen off, and neither the camera nor the encoder holds a wake lock. The service
  * holds a partial wake lock for exactly as long as [RecordingUiState.holdsWakeLock] says: from the
  * start of a session until its last file has been finalised, which is later than "recording" ends.
+ * Its timeout is renewed on a timer ([WAKE_LOCK_REAPPLY_MS]) as well as on state changes: a parked
+ * session can sit through most of an hour without a single state change, and a lock renewed only
+ * when something changed could lapse late in the watch, exactly when the car is about to move.
+ *
+ * ### Alerts
+ *
+ * Each alert is raised once for the thing it is about, never on every state emission: once per
+ * recovery episode, once per storage crossing ([StorageSqueezeAlarm]), and once per session for
+ * Android settings that may cost footage ([BackgroundHealth]). None of them ever stops or blocks
+ * recording.
  *
  * ### Parked
  *
@@ -95,6 +108,9 @@ class RecordingService : LifecycleService() {
     private var alertedEpisode: Long? = null
     private var previousStatus: RecorderStatus = RecorderStatus.Idle
 
+    /** Whether this session's Android settings have been checked; see [reviewBackgroundHealth]. */
+    private var healthCheckedThisSession = false
+
     /**
      * [RecordingUiState.endedWhileParked] as this service instance last saw it, or null before its
      * first state. The controller outlives services, so a fresh one can be handed an old session's
@@ -130,7 +146,7 @@ class RecordingService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
-        notifications = RecordingNotifications(this)
+        notifications = RecordingNotifications(this) { container.sessionJournal.issueResumeToken() }
         notifications.ensureChannels()
     }
 
@@ -272,8 +288,21 @@ class RecordingService : LifecycleService() {
                     updateWakeLock(state)
                     updateNotification(state, assessment, reminder)
                     updateAlerts(state)
+                    reviewBackgroundHealth(state)
+                    reviewStorageSqueeze(assessment)
                     reviewStandDown(state)
                 }
+        }
+
+        // The collector above only runs when something changes, and a parked car changes nothing
+        // for most of an hour. Renew on a timer too, so the lock's own timeout can never be what
+        // ends the watch.
+        lifecycleScope.launch {
+            while (isActive) {
+                delay(WAKE_LOCK_REAPPLY_MS)
+                val state = container.recordingController.state.value
+                if (state.holdsWakeLock) updateWakeLock(state)
+            }
         }
 
         // Turning audio or location on, or granting their permission, needs the matching type
@@ -322,6 +351,7 @@ class RecordingService : LifecycleService() {
                 notifications.cancelAlert(RecordingNotifications.NOTIFICATION_STOPPED)
                 notifications.cancelAlert(RecordingNotifications.NOTIFICATION_RESUME)
                 notifications.cancelAlert(RecordingNotifications.NOTIFICATION_PARKED)
+                notifications.cancelAlert(RecordingNotifications.NOTIFICATION_POWER_PROMPT)
             }
             previousStatus = status
         }
@@ -333,6 +363,36 @@ class RecordingService : LifecycleService() {
             notifications.notifyStoppedWhileParked(settings.parkAfterMinutes + settings.parkedWatchMinutes)
         }
         sawEndedWhileParked = endedWhileParked
+    }
+
+    /**
+     * Once per session, warns if Android's settings may stop recording in the background or hide
+     * the alerts that say it stopped. Read at the start of the session because that is when the
+     * driver is looking at the phone and can fix it before setting off. A warning only: recording
+     * carries on whatever it finds.
+     */
+    private fun reviewBackgroundHealth(state: RecordingUiState) {
+        if (!state.isSessionActive) {
+            healthCheckedThisSession = false
+            return
+        }
+        if (healthCheckedThisSession) return
+        healthCheckedThisSession = true
+        val alert = BackgroundHealth.alertFor(BackgroundHealthFacts.read(this)) ?: return
+        Log.w(TAG, "background health: ${alert.issues}")
+        when (alert.delivery) {
+            HealthDelivery.AlertsNotification -> notifications.notifyBackgroundHealth(alert)
+            HealthDelivery.Toast -> runCatching {
+                Toast.makeText(this, alert.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /** One alert each time protected footage starts squeezing the loop; see [StorageSqueezeAlarm]. */
+    private fun reviewStorageSqueeze(assessment: StorageAssessment?) {
+        val squeeze = storageSqueezeAlarm.update(assessment, container.settingsSnapshot().protectedWarningBytes)
+            ?: return
+        notifications.notifyStorageSqueeze(squeeze)
     }
 
     /**
@@ -398,6 +458,20 @@ class RecordingService : LifecycleService() {
         const val WAKE_LOCK_TIMEOUT_MS = 60L * 60 * 1000
 
         const val WAKE_LOCK_RENEW_MS = 10L * 60 * 1000
+
+        /**
+         * How often the wake lock is re-applied while held, whether or not the state changed.
+         * Renewal then happens at most [WAKE_LOCK_REAPPLY_MS] + [WAKE_LOCK_RENEW_MS] after the last
+         * one, well inside [WAKE_LOCK_TIMEOUT_MS].
+         */
+        const val WAKE_LOCK_REAPPLY_MS = 5L * 60 * 1000
+
+        /**
+         * Lives for the process, not the service: a service stands down after every session, and
+         * one kept per service would raise the same squeeze again at the start of every drive.
+         * Touched only from the main thread.
+         */
+        private val storageSqueezeAlarm = StorageSqueezeAlarm()
 
         /**
          * How long a shutdown may spend closing the current file. Android waits about ten

@@ -12,6 +12,7 @@ import io.github.tunlezah.roadguard.location.LocationEngine
 import io.github.tunlezah.roadguard.map.MapInstallState
 import io.github.tunlezah.roadguard.map.MapRepository
 import io.github.tunlezah.roadguard.power.PowerMonitor
+import io.github.tunlezah.roadguard.recording.BackgroundHealthFacts
 import io.github.tunlezah.roadguard.recording.RecorderStatus
 import io.github.tunlezah.roadguard.recording.RecordingController
 import io.github.tunlezah.roadguard.reminder.LocationReminderMonitor
@@ -69,6 +70,7 @@ class DiagnosticsCollector(
                 deviceSection(),
                 cameraSection(),
                 recordingSection(),
+                backgroundSection(),
                 parkingSection(),
                 locationRemindersSection(),
                 thermalSection(),
@@ -286,6 +288,15 @@ class DiagnosticsCollector(
             },
         )
     }
+
+    /**
+     * What Android lets Roadguard do off screen. The likeliest explanation for a drive with a hole
+     * in it, so it is shown whether or not anything is wrong. Yes/no facts only: nothing personal.
+     */
+    private fun backgroundSection(): DiagnosticsSection = DiagnosticsSection(
+        "Running in the background",
+        backgroundEntries(BackgroundHealthFacts.read(context)),
+    )
 
     /**
      * Why the recording has or has not paused for parking. Every threshold behind it is reasoned,
@@ -804,3 +815,35 @@ class DiagnosticsCollector(
         const val QUARANTINE_LISTING_LIMIT = 20
     }
 }
+
+/**
+ * The diagnostics rows for [facts]. Pure, so the wording and which rows are warnings are tested.
+ * Battery optimisation is reported here and nowhere else: asking to be exempted needs a permission
+ * Roadguard does not hold, and a foreground camera service is not stopped by it on its own.
+ */
+internal fun backgroundEntries(facts: BackgroundHealthFacts): List<DiagnosticsEntry> = listOf(
+    DiagnosticsEntry(
+        "Background activity",
+        if (facts.backgroundRestricted) "restricted by Android" else "not restricted",
+        severity = if (facts.backgroundRestricted) EntrySeverity.Warning else EntrySeverity.Normal,
+    ),
+    DiagnosticsEntry(
+        "Notifications",
+        if (facts.notificationsEnabled) "allowed" else "off",
+        severity = if (facts.notificationsEnabled) EntrySeverity.Normal else EntrySeverity.Warning,
+    ),
+    DiagnosticsEntry(
+        "Urgent alerts channel",
+        if (facts.urgentChannelEnabled) "on" else "off",
+        severity = if (facts.urgentChannelEnabled) EntrySeverity.Normal else EntrySeverity.Warning,
+    ),
+    DiagnosticsEntry(
+        "Other alerts channel",
+        if (facts.alertsChannelEnabled) "on" else "off",
+        severity = if (facts.alertsChannelEnabled) EntrySeverity.Normal else EntrySeverity.Warning,
+    ),
+    DiagnosticsEntry(
+        "Battery optimisation",
+        if (facts.ignoringBatteryOptimisations) "exempt" else "applies (Android's default)",
+    ),
+)

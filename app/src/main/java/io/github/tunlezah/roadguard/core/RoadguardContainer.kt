@@ -297,6 +297,7 @@ class RoadguardContainer(private val appContext: Context) {
         // foreground service may be promoted -- without keeping a service alive between drives just
         // to listen. MainActivity acts on the connection; the recorder observes it while attached.
         powerMonitor.start()
+        io.github.tunlezah.roadguard.recording.PowerStartPrompter.startFor(appContext, this)
         applicationScope.launch {
             try {
                 // Wait for the settings actually persisted on disk. The hot [settings] StateFlow
