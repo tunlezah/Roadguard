@@ -81,11 +81,30 @@ class RecoveryPolicyTest {
     // ── Battery and alerting ────────────────────────────────────────────────────────────
 
     @Test
-    fun `recovery holds the wake lock only within its budget`() {
-        assertThat(RecoveryPolicy.holdsWakeLock(0)).isTrue()
-        assertThat(RecoveryPolicy.holdsWakeLock(RecoveryPolicy.WAKE_LOCK_BUDGET_MS - 1)).isTrue()
-        assertThat(RecoveryPolicy.holdsWakeLock(RecoveryPolicy.WAKE_LOCK_BUDGET_MS)).isFalse()
-        assertThat(RecoveryPolicy.holdsWakeLock(24L * 60 * 60 * 1000)).isFalse()
+    fun `on battery, recovery holds the wake lock only within its budget`() {
+        assertThat(RecoveryPolicy.holdsWakeLock(0, onExternalPower = false)).isTrue()
+        assertThat(RecoveryPolicy.holdsWakeLock(RecoveryPolicy.WAKE_LOCK_BUDGET_MS - 1, onExternalPower = false)).isTrue()
+        assertThat(RecoveryPolicy.holdsWakeLock(RecoveryPolicy.WAKE_LOCK_BUDGET_MS, onExternalPower = false)).isFalse()
+        assertThat(RecoveryPolicy.holdsWakeLock(24L * 60 * 60 * 1000, onExternalPower = false)).isFalse()
+    }
+
+    @Test
+    fun `on external power, recovery holds the wake lock for as long as it lasts`() {
+        // The vehicle pays for it, and a sleeping CPU could leave a slow retry waiting for minutes.
+        for (recoveringFor in listOf(0L, RecoveryPolicy.WAKE_LOCK_BUDGET_MS, 24L * 60 * 60 * 1000, Long.MAX_VALUE)) {
+            assertWithMessage("after $recoveringFor ms")
+                .that(RecoveryPolicy.holdsWakeLock(recoveringFor, onExternalPower = true))
+                .isTrue()
+        }
+    }
+
+    @Test
+    fun `power leaving mid-recovery puts the battery budget back at once`() {
+        // The budget is measured from the start of recovery, not from when power went: a long
+        // outage that loses power is already past it and goes quiet straight away.
+        val longOutage = RecoveryPolicy.WAKE_LOCK_BUDGET_MS * 3
+        assertThat(RecoveryPolicy.holdsWakeLock(longOutage, onExternalPower = true)).isTrue()
+        assertThat(RecoveryPolicy.holdsWakeLock(longOutage, onExternalPower = false)).isFalse()
     }
 
     @Test

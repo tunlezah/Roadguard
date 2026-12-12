@@ -210,7 +210,7 @@ class RoadguardContainer(private val appContext: Context) {
         thermalSource = source
     }
 
-    val recordingController: RecordingController by lazy {
+    private val recordingControllerHolder = lazy {
         RecordingController(
             context = appContext,
             scope = applicationScope,
@@ -233,6 +233,12 @@ class RoadguardContainer(private val appContext: Context) {
             awaitStartupRepair = { withTimeoutOrNull(STARTUP_REPAIR_WAIT_MS) { startupRepair.await() } },
         )
     }
+
+    val recordingController: RecordingController by recordingControllerHolder
+
+    /** The recording controller if something has already created it; never creates it. For the crash finaliser. */
+    val existingRecordingController: RecordingController?
+        get() = if (recordingControllerHolder.isInitialized()) recordingControllerHolder.value else null
 
     /** The places where a location reminder plays; on-device only, like everything else here. */
     val reminderLocations: ReminderLocationRepository by lazy {

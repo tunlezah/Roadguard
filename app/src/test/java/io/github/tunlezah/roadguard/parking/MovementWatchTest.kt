@@ -46,12 +46,40 @@ class MovementWatchTest {
     fun `a car pulling away with the phone in its mount trips the watch within seconds`() {
         val watch = MovementWatch(mounted)
 
-        watch.observe(4, vibration = 0.3f)
+        // Three seconds of the last five.
+        watch.observe(2, vibration = 0.3f)
         assertThat(watch.isMoving).isFalse()
 
         watch.observe(1, vibration = 0.3f)
         assertThat(watch.isMoving).isTrue()
         assertThat(watch.movement?.cue).isEqualTo(MovementCue.Motion)
+    }
+
+    @Test
+    fun `three restless seconds among five trip it even when not in a row`() {
+        val watch = MovementWatch(mounted)
+
+        watch.observe(1, vibration = 0.3f)
+        watch.observe(1, vibration = 0.02f)
+        watch.observe(1, vibration = 0.3f)
+        watch.observe(1, vibration = 0.02f)
+        assertThat(watch.isMoving).isFalse()
+
+        watch.observe(1, vibration = 0.3f)
+        assertThat(watch.isMoving).isTrue()
+    }
+
+    @Test
+    fun `two isolated restless seconds do not resume, however often they recur`() {
+        val watch = MovementWatch(mounted)
+
+        // A restless second every third second: never more than two in any five.
+        repeat(20 * 60) {
+            watch.observe(1, vibration = 0.6f)
+            watch.observe(2, vibration = 0.02f)
+        }
+
+        assertThat(watch.isMoving).isFalse()
     }
 
     @Test
@@ -95,7 +123,7 @@ class MovementWatchTest {
     fun `a door closing or someone climbing in for a moment is not driving off`() {
         val watch = MovementWatch(mounted)
 
-        watch.observe(3, vibration = 0.6f)
+        watch.observe(2, vibration = 0.6f)
         watch.observe(60, vibration = 0.02f)
 
         assertThat(watch.isMoving).isFalse()
@@ -114,9 +142,9 @@ class MovementWatchTest {
     fun `seconds either side of a silence in the data are not one run`() {
         val watch = MovementWatch(mounted)
 
-        watch.observe(4, vibration = 0.3f)
+        watch.observe(2, vibration = 0.3f)
         nowMs += 10_000
-        watch.observe(4, vibration = 0.3f)
+        watch.observe(2, vibration = 0.3f)
         assertThat(watch.isMoving).isFalse()
 
         watch.observe(1, vibration = 0.3f)

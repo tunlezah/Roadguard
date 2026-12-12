@@ -87,6 +87,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -95,8 +96,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -199,8 +202,13 @@ class RecordingController(
     private val scope = CoroutineScope(scope.coroutineContext + dispatcher)
 
     private val recorderExecutor: Executor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "roadguard-recorder").apply { priority = Thread.NORM_PRIORITY + 1 }
+        Thread(runnable, "roadguard-recorder").apply { priority = Thread.NORM_PRIORITY + 1 }.also { recorderThread = it }
     }
+
+    /** The thread [recorderExecutor] delivers record events on; see [finalizeForCrash]. */
+    @Volatile
+    private var recorderThread: Thread? = null
+
     private val stateMutex = Mutex()
     private val thermalPolicy = ThermalPolicy()
     private val batterySafeGate = BatterySafeGate()
@@ -238,6 +246,9 @@ class RecordingController(
 
     private var lifecycleOwner: LifecycleOwner? = null
     private var overlayEffect: VideoOverlayEffect? = null
+
+    /** Written only on the serial dispatcher; volatile because [finalizeForCrash] reads it from any thread. */
+    @Volatile
     private var activeRecording: Recording? = null
     private var sequence: Long = 0L
     private var boundProfile: RecordingProfile? = null
@@ -375,19 +386,28 @@ class RecordingController(
         }
     }
 
+    /**
+     * Starts the collectors that drive the recorder, each supervised on its own: one that throws
+     * is logged and restarted ([runSupervised]) and its siblings carry on, where a plain parent job
+     * used to cancel all ten. All of them still run on the serial dispatcher, and cancelling
+     * [supervisionJob] still stops every one of them.
+     */
     private fun startSupervision() {
         supervisionJob?.cancel()
         supervisionJob = scope.launch {
-            launch { settingsRepository.settings.collect { onSettings(it) } }
-            launch { thermalSource.reading.collect { onThermalReading(it) } }
-            launch { powerMonitor.transitions.collect { onPowerTransition(it) } }
-            launch { powerMonitor.state.collect { onBatteryState(it) } }
-            launch { cameraSession.cameraError.collect { onCameraError(it) } }
-            launch { cameraSession.cameraOpen.collect { open -> if (open) onCameraReopened() } }
-            launch { locationEngine.state.collect { onLocationState(it) } }
-            launch { orientationTracker.surfaceRotation.collect { applyPreviewRotation(it) } }
-            launch { tickLoop() }
-            launch { watchdogLoop() }
+            supervisorScope {
+                fun supervised(name: String, block: suspend () -> Unit) = launch { runSupervised(name, block = block) }
+                supervised("settings") { settingsRepository.settings.collect { onSettings(it) } }
+                supervised("thermal") { thermalSource.reading.collect { onThermalReading(it) } }
+                supervised("power transition") { powerMonitor.transitions.collect { onPowerTransition(it) } }
+                supervised("battery") { powerMonitor.state.collect { onBatteryState(it) } }
+                supervised("camera error") { cameraSession.cameraError.collect { onCameraError(it) } }
+                supervised("camera open") { cameraSession.cameraOpen.collect { open -> if (open) onCameraReopened() } }
+                supervised("location") { locationEngine.state.collect { onLocationState(it) } }
+                supervised("rotation") { orientationTracker.surfaceRotation.collect { applyPreviewRotation(it) } }
+                supervised("tick") { tickLoop() }
+                supervised("watchdog") { watchdogLoop() }
+            }
         }
     }
 
@@ -485,6 +505,44 @@ class RecordingController(
                 }
             }
         }
+    }
+
+    /**
+     * The process is dying of an uncaught exception: close the current clip while there is still
+     * time, so it is playable rather than a file with no index. Called by [CrashFinalizer].
+     *
+     * Unlike [finalizeForShutdown] this cannot be an orderly stop. It may run on any thread --
+     * including a main thread that is already dead to everything else -- while the serial
+     * dispatcher is wedged or holding [stateMutex]. So it takes no lock, never suspends, changes no
+     * controller state and never throws: it reads the active recording, tells it to stop, and waits
+     * up to [timeoutMs] for that clip's Finalize, which CameraX produces on its own threads. The
+     * file is then left for start-up reconciliation to adopt, exactly like any clip a stop closed.
+     *
+     * A segment caught in the instant between one clip closing and the next being stored has no
+     * recording to stop here; that clip, like one cut off by a native crash or a kill, is left to
+     * start-up reconciliation's handling of truncated files.
+     *
+     * @return true when a recording was stopped and its Finalize arrived in time.
+     */
+    fun finalizeForCrash(timeoutMs: Long): Boolean = try {
+        val handle = activeSegment
+        val recording = activeRecording
+        if (recording == null) {
+            false
+        } else {
+            runCatching { recording.stop() }
+            // Finalize is delivered on the recorder thread. Waiting on that thread for it would
+            // only spend the whole timeout before the process dies anyway.
+            if (handle == null || Thread.currentThread() === recorderThread) {
+                false
+            } else {
+                val done = CountDownLatch(1)
+                handle.finalized.invokeOnCompletion { done.countDown() }
+                done.await(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            }
+        }
+    } catch (error: Throwable) {
+        false
     }
 
     // ── Start / stop ──────────────────────────────────────────────────────────────────────────
@@ -1660,7 +1718,8 @@ class RecordingController(
         val recoveringFor = SystemClock.elapsedRealtime() - since
         val reconnecting = _state.value.status == RecorderStatus.Recovering
         val overdue = reconnecting && RecoveryPolicy.isOverdue(recoveringFor)
-        val idle = reconnecting && !RecoveryPolicy.holdsWakeLock(recoveringFor)
+        val onExternalPower = powerMonitor.state.value.isOnExternalPower
+        val idle = reconnecting && !RecoveryPolicy.holdsWakeLock(recoveringFor, onExternalPower)
         val current = _state.value
         if (current.recoveryOverdue != overdue || current.recoveryIdle != idle) {
             update { it.copy(recoveryOverdue = overdue, recoveryIdle = idle) }
