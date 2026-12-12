@@ -139,6 +139,21 @@ interface SegmentDao {
     )
     suspend fun markComplete(id: Long, durationMs: Long, sizeBytes: Long, endLatitude: Double?, endLongitude: Double?)
 
+    /**
+     * Records that a clip cut off by a crash was rebuilt: whole now, its new length and size, and
+     * the label that marks it as recovered.
+     *
+     * Targeted for the same reason as [markComplete]: the rebuild runs while the recorder and the
+     * gallery are live, and a protection applied meanwhile must not be written back as cleared.
+     *
+     * @return the number of rows changed: 0 when the clip was deleted while it was being rebuilt.
+     */
+    @Query(
+        "UPDATE segments SET isComplete = 1, durationMs = :durationMs, sizeBytes = :sizeBytes, " +
+            "profileLabel = :profileLabel WHERE id = :id",
+    )
+    suspend fun markSalvaged(id: Long, durationMs: Long, sizeBytes: Long, profileLabel: String): Int
+
     /** Average bytes per second across recent complete segments, for storage estimates. */
     @Query(
         "SELECT CASE WHEN SUM(durationMs) > 0 THEN (SUM(sizeBytes) * 1000.0) / SUM(durationMs) ELSE 0 END " +
