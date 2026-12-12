@@ -11,13 +11,16 @@ enum class ThermalLevel(val ordinalLevel: Int, val label: String) {
     /** Nothing to do. Run the recommended profile. */
     Normal(0, "Normal"),
 
-    /** Warm. Shed optional work, but do not touch recording quality. */
+    /** Warm. Shed optional work and dim the screen, but do not touch recording quality. */
     Elevated(1, "Elevated"),
 
-    /** Hot. Reduce recording cost and stop rendering the map. */
+    /** Hot. Reduce recording cost and stop rendering the map, but keep the resolution. */
     High(2, "High"),
 
-    /** Throttling or close to it. Preserve a valid recording above all else. */
+    /**
+     * Throttling or close to it. Preserve a valid recording above all else: lower resolution and
+     * clips short enough that little is lost if the phone shuts down.
+     */
     Critical(3, "Critical"),
     ;
 
@@ -90,7 +93,9 @@ enum class MapRenderBudget(val label: String) {
  * Every field is a *ceiling*, not a command: the recorder combines it with the user's
  * settings and the device profile, and only ever reduces.
  *
- * @property qualityStepDown how many steps down the resolution ladder to move.
+ * @property qualityStepDown how many steps down the resolution ladder to move. Only
+ *   [ThermalLevel.Critical] sets one: resolution is what makes a number plate readable, so it is
+ *   the last thing given up.
  * @property qualityCeiling the richest CameraX quality allowed (`"HD"` for 720p), or null for no
  *   ceiling. The thermal ladder never sets it; battery-safe mode does
  *   ([io.github.tunlezah.roadguard.power.PowerPolicy.restrain]). A ceiling rather than another
@@ -106,7 +111,6 @@ enum class MapRenderBudget(val label: String) {
  */
 data class ThermalPlan(
     val level: ThermalLevel,
-    val previewFrameRateCap: Int?,
     val mapRenderBudget: MapRenderBudget,
     val allowVideoOverlay: Boolean,
     val allowSecondCamera: Boolean,
@@ -118,7 +122,6 @@ data class ThermalPlan(
     val frameRateCap: Int?,
     val bitrateScale: Float,
     val reduceUiAnimation: Boolean,
-    val detachPreviewWhenHidden: Boolean,
     val warnUser: Boolean,
     val userMessage: String?,
     val qualityCeiling: String? = null,

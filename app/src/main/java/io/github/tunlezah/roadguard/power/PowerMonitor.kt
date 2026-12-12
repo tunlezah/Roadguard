@@ -19,6 +19,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * registration, so there is nothing to poll and no wake-ups Roadguard did not need. The
  * `ACTION_POWER_CONNECTED`/`DISCONNECTED` broadcasts are also observed, because they are the
  * events that map to "the ignition came on" and "the ignition went off" in a vehicle.
+ *
+ * Each battery reading also carries the level's direction ([PowerState.isLevelFalling]), because a
+ * phone can report "charging" on a car USB port that cannot keep up with recording.
  */
 class PowerMonitor(private val context: Context) {
 
@@ -33,10 +36,17 @@ class PowerMonitor(private val context: Context) {
     private val powerManager = context.getSystemService(PowerManager::class.java)
     private var registered = false
 
+    /**
+     * Kept for the life of the monitor, not of a recording, so a session that starts on a draining
+     * charger already knows it is draining. Fed only from the main thread: `registerReceiver`
+     * without a handler delivers there, and [start] is called there.
+     */
+    private val trend = BatteryTrend()
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_BATTERY_CHANGED -> _state.value = intent.toPowerState()
+                Intent.ACTION_BATTERY_CHANGED -> _state.value = withTrend(intent.toPowerState())
                 Intent.ACTION_POWER_CONNECTED -> _transitions.value =
                     PowerTransition.Connected(System.currentTimeMillis())
 
@@ -62,7 +72,7 @@ class PowerMonitor(private val context: Context) {
         runCatching {
             // The sticky battery intent is returned here, giving the current state for free.
             context.registerReceiver(receiver, filter)?.let { sticky ->
-                _state.value = sticky.toPowerState()
+                _state.value = withTrend(sticky.toPowerState())
             }
             registered = true
         }.onFailure { Log.w(TAG, "power monitor registration failed", it) }
@@ -73,6 +83,9 @@ class PowerMonitor(private val context: Context) {
         runCatching { context.unregisterReceiver(receiver) }
         registered = false
     }
+
+    private fun withTrend(reading: PowerState): PowerState =
+        reading.copy(isLevelFalling = trend.update(reading.batteryPercent, reading.isCharging))
 
     fun consumeTransition() {
         _transitions.value = null

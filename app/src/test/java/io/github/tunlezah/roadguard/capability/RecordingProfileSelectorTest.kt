@@ -3,6 +3,7 @@ package io.github.tunlezah.roadguard.capability
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import io.github.tunlezah.roadguard.power.PowerPolicy
+import io.github.tunlezah.roadguard.settings.BitrateSetting
 import io.github.tunlezah.roadguard.settings.CameraFacing
 import io.github.tunlezah.roadguard.settings.FrameRateSetting
 import io.github.tunlezah.roadguard.settings.QualitySetting
@@ -12,6 +13,7 @@ import io.github.tunlezah.roadguard.thermal.ThermalLevel
 import io.github.tunlezah.roadguard.thermal.ThermalPolicy
 import io.github.tunlezah.roadguard.thermal.ThermalPolicy.Companion.planFor
 import org.junit.Test
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -21,16 +23,19 @@ import kotlin.math.roundToInt
  *
  * The contracts asserted here are the ones a dashcam cannot get wrong:
  *
- *  * **Auto is not "maximum".** Auto means the best quality the device can sustain for hours
- *    in a hot windscreen, so it tops out at 1080p30 even on a [DeviceTier.Capable] phone that
- *    advertises 4K. A slightly lower-quality recording that runs all day beats a better one
- *    that thermally collapses ten minutes into a trip -- and the reason is written into the
- *    rationale so a user can see it in Diagnostics rather than assuming Roadguard is broken.
+ *  * **Auto is not "maximum".** Auto means 1080p30 on every tier -- enough pixels across a number
+ *    plate to read it at a useful distance -- even on a [DeviceTier.Capable] phone that
+ *    advertises 4K, which is a thermal cliff. A device with no hardware encoder confirmed at
+ *    1080p30 gets 720p. The reason is written into the rationale so a user can see it in
+ *    Diagnostics rather than assuming Roadguard is broken.
  *  * **Never request what cannot be delivered.** Anything the camera or a hardware encoder does
  *    not report is walked down the ladder, and the step-down is explained.
  *  * **Heat is paid for in the documented order.** At [ThermalLevel.Elevated] recording quality
  *    is untouched -- identical resolution, frame rate and bitrate -- and only optional extras are
- *    shed. Resolution is only surrendered at [ThermalLevel.High] and beyond.
+ *    shed. [ThermalLevel.High] pays with frame rate, bitrate and the overlay but keeps the
+ *    resolution; only [ThermalLevel.Critical] surrenders resolution.
+ *  * **Bitrate follows the driver's setting.** The table figures, scaled for frame rate, codec and
+ *    heat, and held inside what the encoder accepts; `DeviceDefault` leaves it to the phone.
  *  * **Expensive extras are gated three ways.** Dual camera needs platform concurrency support,
  *    a Capable tier *and* thermal headroom; every refusal says which gate closed.
  *  * **Compatibility over file size.** H.264 is predicted wherever a hardware H.264 encoder
@@ -88,6 +93,7 @@ class RecordingProfileSelectorTest {
         maxHeight: Int? = UHD.height,
         achievableFrameRates: Map<Resolution, Int> = emptyMap(),
         maxInstances: Int? = 4,
+        bitrateRange: LongRange? = null,
     ) = EncoderCapability(
         name = if (hardwareAccelerated) "c2.hw.$mimeType" else "c2.android.sw.$mimeType",
         mimeType = mimeType,
@@ -95,7 +101,7 @@ class RecordingProfileSelectorTest {
         softwareOnly = !hardwareAccelerated,
         maxWidth = maxWidth,
         maxHeight = maxHeight,
-        bitrateRange = null,
+        bitrateRange = bitrateRange,
         maxInstances = maxInstances,
         achievableFrameRates = achievableFrameRates,
     )
@@ -149,7 +155,7 @@ class RecordingProfileSelectorTest {
     }
 
     @Test
-    fun `Auto on a Baseline device selects 720p30`() {
+    fun `Auto on a Baseline device selects 1080p30 when a hardware encoder confirms it`() {
         val profile = RecordingProfileSelector.select(
             capabilities = device(),
             assessment = assessment(DeviceTier.Baseline, points = 1),
@@ -157,10 +163,70 @@ class RecordingProfileSelectorTest {
             thermalPlan = NORMAL,
         )
 
-        assertThat(profile.cameraXQuality).isEqualTo("HD")
-        assertThat(profile.resolution).isEqualTo(HD)
+        assertThat(profile.cameraXQuality).isEqualTo("FHD")
+        assertThat(profile.resolution).isEqualTo(FHD)
         assertThat(profile.frameRate).isEqualTo(30)
-        assertRationaleMentions(profile, "Auto caps this tier at HD")
+        assertRationaleMentions(profile, "Auto caps this tier at FHD")
+    }
+
+    @Test
+    fun `Auto falls back to 720p when 1080p30 is not supported or not confirmed in hardware`() {
+        data class Case(val name: String, val capabilities: DeviceCapabilities, val note: String)
+
+        val cases = listOf(
+            Case(
+                "hardware encoder tops out at 720p",
+                device(encoders = listOf(encoder(maxWidth = HD.width, maxHeight = HD.height))),
+                "no hardware encoder is confirmed at FHD 30 fps",
+            ),
+            Case(
+                "hardware encoder reaches 1080p only below 30 fps",
+                device(encoders = listOf(encoder(achievableFrameRates = mapOf(FHD to 24)))),
+                "no hardware encoder is confirmed at FHD 30 fps",
+            ),
+            Case(
+                "only a software encoder",
+                device(encoders = listOf(encoder(hardwareAccelerated = false))),
+                "no hardware encoder is confirmed at FHD 30 fps",
+            ),
+            Case(
+                "encoders not probed yet",
+                device(encoders = emptyList()),
+                "no hardware encoder is confirmed at FHD 30 fps",
+            ),
+            Case(
+                "camera does not list FHD",
+                device(cameras = listOf(camera(supportedQualities = listOf("HD", "SD")))),
+                "FHD is not supported here; using HD",
+            ),
+        )
+        for (case in cases) {
+            for (tier in DeviceTier.entries) {
+                val profile = RecordingProfileSelector.select(
+                    capabilities = case.capabilities,
+                    assessment = assessment(tier),
+                    settings = settings(),
+                    thermalPlan = NORMAL,
+                )
+                assertWithMessage("${case.name}, ${tier.label}").that(profile.cameraXQuality).isEqualTo("HD")
+                assertWithMessage("${case.name}, ${tier.label}: ${rationaleOf(profile)}")
+                    .that(profile.rationale.any { it.contains(case.note) }).isTrue()
+            }
+        }
+    }
+
+    @Test
+    fun `Auto selects 1080p30 on every tier`() {
+        for (tier in DeviceTier.entries) {
+            val profile = RecordingProfileSelector.select(
+                capabilities = device(),
+                assessment = assessment(tier),
+                settings = settings(),
+                thermalPlan = NORMAL,
+            )
+            assertWithMessage(tier.label).that(profile.cameraXQuality).isEqualTo("FHD")
+            assertWithMessage(tier.label).that(profile.frameRate).isEqualTo(30)
+        }
     }
 
     @Test
@@ -435,19 +501,32 @@ class RecordingProfileSelectorTest {
     }
 
     @Test
-    fun `High steps resolution down one rung and starts constraining bitrate`() {
+    fun `High keeps the resolution and pays with frame rate, bitrate and the overlay`() {
         val normal = selectAt(NORMAL)
         val high = selectAt(HIGH)
 
         assertThat(normal.resolution).isEqualTo(FHD)
-        assertThat(high.resolution).isEqualTo(HD)
-        assertThat(high.cameraXQuality).isEqualTo("HD")
-        assertThat(high.targetBitrateBps).isGreaterThan(0)
-        assertRationaleMentions(high, "stepped resolution down to HD")
+        assertThat(high.resolution).isEqualTo(FHD)
+        assertThat(high.cameraXQuality).isEqualTo("FHD")
+        assertThat(high.rationale.none { it.contains("stepped resolution down") }).isTrue()
+        assertThat(high.frameRate).isEqualTo(24)
+        assertThat(normal.burnInOverlays).isTrue()
+        assertThat(high.burnInOverlays).isFalse()
+        assertRationaleMentions(high, "Video overlays suspended at thermal level High")
 
-        val nominal = RecordingProfileSelector.nominalBitrate(HD, high.frameRate, high.codecMimeType)
-        assertThat(high.targetBitrateBps).isEqualTo((nominal * HIGH.bitrateScale).roundToInt())
-        assertThat(high.targetBitrateBps).isLessThan(nominal)
+        // Balanced at 1080p, scaled for 24 fps, then for heat.
+        val base = (8_000_000 * (24 / 30.0).pow(0.75)).roundToInt()
+        assertThat(high.targetBitrateBps).isEqualTo((base * HIGH.bitrateScale.toDouble()).roundToInt())
+        assertThat(high.targetBitrateBps).isLessThan(normal.targetBitrateBps)
+    }
+
+    @Test
+    fun `High never changes resolution for any requested quality`() {
+        for (quality in QualitySetting.entries) {
+            val normal = selectAt(NORMAL, settings().copy(quality = quality))
+            val high = selectAt(HIGH, settings().copy(quality = quality))
+            assertWithMessage(quality.label).that(high.cameraXQuality).isEqualTo(normal.cameraXQuality)
+        }
     }
 
     @Test
@@ -487,7 +566,7 @@ class RecordingProfileSelectorTest {
 
         val cases = listOf(
             Case("Normal, 60 fps requested", NORMAL, FrameRateSetting.Fps60, 60),
-            Case("High caps 60 fps at 30", HIGH, FrameRateSetting.Fps60, 30),
+            Case("High caps 60 fps at 24", HIGH, FrameRateSetting.Fps60, 24),
             Case("Critical caps 60 fps at 24", CRITICAL, FrameRateSetting.Fps60, 24),
             Case("Critical leaves 24 fps alone", CRITICAL, FrameRateSetting.Fps24, 24),
             Case("Elevated leaves 30 fps alone", ELEVATED, FrameRateSetting.Fps30, 30),
@@ -514,55 +593,168 @@ class RecordingProfileSelectorTest {
 
     // ------------------------------------------------------------------- bitrate
 
+    private fun bitrateAt(
+        setting: BitrateSetting,
+        quality: QualitySetting = QualitySetting.FullHd1080p,
+        frameRate: FrameRateSetting = FrameRateSetting.Fps30,
+        plan: io.github.tunlezah.roadguard.thermal.ThermalPlan = NORMAL,
+        capabilities: DeviceCapabilities = capableDevice(),
+    ) = RecordingProfileSelector.select(
+        capabilities = capabilities,
+        assessment = assessment(DeviceTier.Capable),
+        settings = settings().copy(bitrate = setting, quality = quality, frameRate = frameRate),
+        thermalPlan = plan,
+    )
+
     @Test
-    fun `targetBitrateBps is zero exactly when the thermal plan is not scaling bitrate`() {
-        for (level in ThermalLevel.entries) {
-            val plan = planFor(level)
-            val profile = selectAt(plan)
-            if (plan.bitrateScale == 1.0f) {
-                assertWithMessage("${level.label} lets the device decide")
-                    .that(profile.targetBitrateBps).isEqualTo(0)
-            } else {
-                assertWithMessage("${level.label} deliberately reduces bitrate")
-                    .that(profile.targetBitrateBps).isGreaterThan(0)
-                assertRationaleMentions(profile, "Bitrate scaled to")
+    fun `each bitrate setting asks for its table figure at 30 fps H264`() {
+        val expected = mapOf(
+            BitrateSetting.Economy to mapOf(
+                QualitySetting.Sd480p to 1_800_000,
+                QualitySetting.Hd720p to 3_500_000,
+                QualitySetting.FullHd1080p to 6_000_000,
+                QualitySetting.Uhd2160p to 18_000_000,
+            ),
+            BitrateSetting.Balanced to mapOf(
+                QualitySetting.Sd480p to 2_500_000,
+                QualitySetting.Hd720p to 5_000_000,
+                QualitySetting.FullHd1080p to 8_000_000,
+                QualitySetting.Uhd2160p to 24_000_000,
+            ),
+        )
+        for ((setting, byQuality) in expected) {
+            for ((quality, bps) in byQuality) {
+                val profile = bitrateAt(setting, quality)
+                assertWithMessage("${setting.name} ${quality.name}").that(profile.targetBitrateBps).isEqualTo(bps)
+                assertWithMessage("${setting.name} ${quality.name}")
+                    .that(RecordingProfileSelector.tableBitrate(setting, profile.cameraXQuality, 30, VideoMimeTypes.H264))
+                    .isEqualTo(bps)
             }
         }
-        // Guards the test above against a future plan table where nothing scales bitrate.
+    }
+
+    @Test
+    fun `the default setting records 1080p at 8 Mbps`() {
+        assertThat(Settings().bitrate).isEqualTo(BitrateSetting.Balanced)
+        val profile = selectAt(NORMAL)
+        assertThat(profile.resolution).isEqualTo(FHD)
+        assertThat(profile.targetBitrateBps).isEqualTo(8_000_000)
+        assertRationaleMentions(profile, "Bitrate 8.0 Mbps")
+    }
+
+    @Test
+    fun `DeviceDefault leaves the bitrate to the phone unless heat reduces it`() {
+        for (level in listOf(ThermalLevel.Normal, ThermalLevel.Elevated)) {
+            val profile = bitrateAt(BitrateSetting.DeviceDefault, plan = planFor(level))
+            assertWithMessage(level.label).that(profile.targetBitrateBps).isEqualTo(0)
+        }
+        assertThat(RecordingProfileSelector.tableBitrate(BitrateSetting.DeviceDefault, "FHD", 30, VideoMimeTypes.H264))
+            .isNull()
+    }
+
+    @Test
+    fun `DeviceDefault under heat scales twice the Balanced figure, never the old bits-per-pixel guess`() {
+        // The phone's own bitrate is not known to Roadguard, so the base is twice Balanced.
+        val high = bitrateAt(BitrateSetting.DeviceDefault, plan = HIGH)
+        val balancedAt24 = RecordingProfileSelector.tableBitrate(BitrateSetting.Balanced, "FHD", 24, VideoMimeTypes.H264)!!
+        assertThat(high.frameRate).isEqualTo(24)
+        assertThat(high.targetBitrateBps).isEqualTo((2 * balancedAt24 * HIGH.bitrateScale.toDouble()).roundToInt())
+        assertRationaleMentions(high, "Bitrate scaled to")
+
+        // Heat never makes Highest detail worse than the default.
+        for (plan in listOf(HIGH, CRITICAL)) {
+            val deviceDefault = bitrateAt(BitrateSetting.DeviceDefault, plan = plan)
+            val balanced = bitrateAt(BitrateSetting.Balanced, plan = plan)
+            assertWithMessage(plan.level.label).that(deviceDefault.targetBitrateBps)
+                .isGreaterThan(balanced.targetBitrateBps)
+        }
+    }
+
+    @Test
+    fun `other frame rates scale the figure by the three-quarter power`() {
+        val at30 = bitrateAt(BitrateSetting.Balanced, frameRate = FrameRateSetting.Fps30).targetBitrateBps
+        val at24 = bitrateAt(BitrateSetting.Balanced, frameRate = FrameRateSetting.Fps24).targetBitrateBps
+        val at60 = bitrateAt(BitrateSetting.Balanced, frameRate = FrameRateSetting.Fps60).targetBitrateBps
+
+        assertThat(at24).isEqualTo((8_000_000 * (24 / 30.0).pow(0.75)).roundToInt())
+        assertThat(at60).isEqualTo((8_000_000 * 2.0.pow(0.75)).roundToInt())
+        // The figures the plan quotes: about x0.85 and x1.68.
+        assertThat(at24.toDouble() / at30).isWithin(0.005).of(0.85)
+        assertThat(at60.toDouble() / at30).isWithin(0.005).of(1.68)
+    }
+
+    @Test
+    fun `HEVC asks for seven tenths of the H264 figure`() {
+        val hevcOnly = device(
+            encoders = listOf(
+                encoder(mimeType = VideoMimeTypes.H264, hardwareAccelerated = false),
+                encoder(mimeType = VideoMimeTypes.HEVC),
+            ),
+        )
+        val profile = bitrateAt(BitrateSetting.Balanced, capabilities = hevcOnly)
+        assertThat(profile.codecMimeType).isEqualTo(VideoMimeTypes.HEVC)
+        assertThat(profile.targetBitrateBps).isEqualTo(5_600_000)
+        for (quality in listOf("SD", "HD", "FHD", "UHD")) {
+            val h264 = RecordingProfileSelector.tableBitrate(BitrateSetting.Economy, quality, 30, VideoMimeTypes.H264)!!
+            val hevc = RecordingProfileSelector.tableBitrate(BitrateSetting.Economy, quality, 30, VideoMimeTypes.HEVC)!!
+            assertWithMessage(quality).that(hevc).isEqualTo((h264 * 0.7).roundToInt())
+        }
+    }
+
+    @Test
+    fun `thermal scaling multiplies the chosen figure and never goes below scale times base`() {
+        for (setting in listOf(BitrateSetting.Economy, BitrateSetting.Balanced)) {
+            for (level in ThermalLevel.entries) {
+                val plan = planFor(level)
+                val profile = bitrateAt(setting, plan = plan)
+                val base = RecordingProfileSelector.tableBitrate(
+                    setting,
+                    profile.cameraXQuality,
+                    profile.frameRate,
+                    profile.codecMimeType,
+                )!!
+                val name = "${setting.name} ${level.label}"
+                assertWithMessage(name).that(profile.targetBitrateBps)
+                    .isEqualTo((base * plan.bitrateScale.toDouble()).roundToInt())
+                assertWithMessage(name).that(profile.targetBitrateBps.toDouble())
+                    .isAtLeast(Math.floor(base * plan.bitrateScale.toDouble()))
+                if (plan.bitrateScale < 1.0f) assertRationaleMentions(profile, "Bitrate scaled to")
+            }
+        }
+        // Guards the loop above against a plan table where nothing scales bitrate.
         assertThat(NORMAL.bitrateScale).isEqualTo(1.0f)
         assertThat(HIGH.bitrateScale).isLessThan(1.0f)
     }
 
     @Test
-    fun `nominalBitrate scales with pixels and frame rate`() {
-        val hdAt30 = RecordingProfileSelector.nominalBitrate(HD, 30, VideoMimeTypes.H264)
-        val hdAt60 = RecordingProfileSelector.nominalBitrate(HD, 60, VideoMimeTypes.H264)
-        val fhdAt30 = RecordingProfileSelector.nominalBitrate(FHD, 30, VideoMimeTypes.H264)
-        val uhdAt30 = RecordingProfileSelector.nominalBitrate(UHD, 30, VideoMimeTypes.H264)
-
-        assertThat(hdAt60).isEqualTo(hdAt30 * 2)
-        // FHD is exactly 2.25x the pixels of HD; UHD is exactly 4x FHD.
-        assertThat(fhdAt30).isEqualTo((hdAt30 * 2.25).roundToInt())
-        assertThat(uhdAt30).isEqualTo(fhdAt30 * 4)
-    }
-
-    @Test
-    fun `nominalBitrate is lower for HEVC than for H264 at the same resolution`() {
-        for (resolution in listOf(UHD, FHD, HD)) {
-            val h264 = RecordingProfileSelector.nominalBitrate(resolution, 30, VideoMimeTypes.H264)
-            val hevc = RecordingProfileSelector.nominalBitrate(resolution, 30, VideoMimeTypes.HEVC)
-            assertWithMessage(resolution.toString()).that(hevc).isLessThan(h264)
+    fun `Economy asks for less than Balanced at every quality and level`() {
+        for (quality in listOf(QualitySetting.Sd480p, QualitySetting.Hd720p, QualitySetting.FullHd1080p, QualitySetting.Uhd2160p)) {
+            for (level in ThermalLevel.entries) {
+                val economy = bitrateAt(BitrateSetting.Economy, quality, plan = planFor(level))
+                val balanced = bitrateAt(BitrateSetting.Balanced, quality, plan = planFor(level))
+                assertWithMessage("${quality.name} ${level.label}").that(economy.targetBitrateBps)
+                    .isLessThan(balanced.targetBitrateBps)
+            }
         }
     }
 
     @Test
-    fun `nominalBitrate never drops below 1 Mbps and treats a missing resolution as 720p`() {
-        assertThat(RecordingProfileSelector.nominalBitrate(SD, 24, VideoMimeTypes.HEVC))
-            .isEqualTo(1_000_000)
-        assertThat(RecordingProfileSelector.nominalBitrate(Resolution(160, 120), 1, VideoMimeTypes.H264))
-            .isEqualTo(1_000_000)
-        assertThat(RecordingProfileSelector.nominalBitrate(null, 30, VideoMimeTypes.H264))
-            .isEqualTo(RecordingProfileSelector.nominalBitrate(HD, 30, VideoMimeTypes.H264))
+    fun `the bitrate is held inside the range the encoder reports`() {
+        val narrow = capableDevice().copy(encoders = listOf(encoder(bitrateRange = 1_000_000L..4_000_000L)))
+        val capped = bitrateAt(BitrateSetting.Balanced, capabilities = narrow)
+        assertThat(capped.targetBitrateBps).isEqualTo(4_000_000)
+        assertRationaleMentions(capped, "Encoder accepts")
+
+        val highFloor = capableDevice().copy(encoders = listOf(encoder(bitrateRange = 10_000_000L..100_000_000L)))
+        assertThat(bitrateAt(BitrateSetting.Balanced, capabilities = highFloor).targetBitrateBps).isEqualTo(10_000_000)
+
+        val roomy = capableDevice().copy(encoders = listOf(encoder(bitrateRange = 64_000L..200_000_000L)))
+        val untouched = bitrateAt(BitrateSetting.Balanced, capabilities = roomy)
+        assertThat(untouched.targetBitrateBps).isEqualTo(8_000_000)
+        assertThat(untouched.rationale.none { it.contains("Encoder accepts") }).isTrue()
+
+        // DeviceDefault's 0 means "the phone decides" and is not a figure to clamp.
+        assertThat(bitrateAt(BitrateSetting.DeviceDefault, capabilities = highFloor).targetBitrateBps).isEqualTo(0)
     }
 
     // --------------------------------------------------------------- dual camera
@@ -856,10 +1048,19 @@ class RecordingProfileSelectorTest {
     }
 
     @Test
+    fun `battery-safe mode caps Auto at 720p on every tier`() {
+        for (tier in DeviceTier.entries) {
+            val profile = selectAt(batterySafe, tier = tier)
+            assertWithMessage(tier.label).that(profile.cameraXQuality).isEqualTo("HD")
+            assertRationaleMentions(profile, "Battery-safe mode caps resolution at HD")
+        }
+    }
+
+    @Test
     fun `battery-safe mode is a ceiling, so a lower resolution is left where it is`() {
-        val baseline = selectAt(batterySafe, tier = DeviceTier.Baseline)
-        assertThat(baseline.cameraXQuality).isEqualTo("HD")
-        assertThat(baseline.rationale.none { it.contains("Battery-safe") }).isTrue()
+        val hd = selectAt(batterySafe, settings().copy(quality = QualitySetting.Hd720p))
+        assertThat(hd.cameraXQuality).isEqualTo("HD")
+        assertThat(hd.rationale.none { it.contains("Battery-safe") }).isTrue()
 
         val sd = selectAt(batterySafe, settings().copy(quality = QualitySetting.Sd480p))
         assertThat(sd.cameraXQuality).isEqualTo("SD")
@@ -1033,7 +1234,9 @@ class RecordingProfileSelectorTest {
         // A cheap tripwire: if the plan table moves, the assertions above stop meaning what
         // they say, so fail here with a clear message rather than mysteriously elsewhere.
         assertThat(ELEVATED.qualityStepDown).isEqualTo(0)
-        assertThat(HIGH.qualityStepDown).isEqualTo(1)
+        assertThat(HIGH.qualityStepDown).isEqualTo(0)
+        assertThat(HIGH.allowVideoOverlay).isFalse()
+        assertThat(HIGH.frameRateCap).isEqualTo(24)
         assertThat(CRITICAL.qualityStepDown).isEqualTo(2)
         assertThat(CRITICAL.allowVideoOverlay).isFalse()
         assertThat(ELEVATED.allowVideoOverlay).isTrue()

@@ -28,9 +28,11 @@ import org.junit.Test
  *  * **Recording is never stopped for heat.** A dashcam that shuts its recorder down when the
  *    windscreen mount gets hot has failed at the only job it has, so every rung of the ladder
  *    must still describe a running recorder.
- *  * **Cheap mitigations are spent first.** At [ThermalLevel.Elevated] the map, the preview and
+ *  * **Cheap mitigations are spent first.** At [ThermalLevel.Elevated] the screen, the map and
  *    the second camera are shed while recording quality is left completely alone. Evidence
- *    quality must not be paid out for heat until there is nothing else left to give.
+ *    quality must not be paid out for heat until there is nothing else left to give, and
+ *    resolution -- what makes a number plate readable -- is the last of it, at
+ *    [ThermalLevel.Critical] only.
  *  * **No flapping.** Escalation is immediate because heat is a real risk, but relaxing a
  *    mitigation needs the cooler reading to hold for [DEESCALATE_HOLD_MS] and then only steps
  *    down one rung. Otherwise the recorder rebinds its camera session -- and cuts a segment --
@@ -348,7 +350,6 @@ class ThermalPolicyTest {
         assertThat(plan.qualityStepDown).isEqualTo(0)
         assertThat(plan.frameRateCap).isNull()
         assertThat(plan.bitrateScale).isEqualTo(1.0f)
-        assertThat(plan.previewFrameRateCap).isNull()
         assertThat(plan.mapRenderBudget).isEqualTo(MapRenderBudget.Full)
         assertThat(plan.allowVideoOverlay).isTrue()
         assertThat(plan.allowSecondCamera).isTrue()
@@ -357,6 +358,8 @@ class ThermalPolicyTest {
         assertThat(plan.reduceUiAnimation).isFalse()
         assertThat(plan.warnUser).isFalse()
         assertThat(plan.userMessage).isNull()
+        assertThat(plan.dimDisplay).isFalse()
+        assertThat(plan.maxSegmentSeconds).isNull()
     }
 
     @Test
@@ -382,10 +385,12 @@ class ThermalPolicyTest {
         // ...while the optional, evidence-irrelevant work is already being shed.
         assertThat(plan.mapRenderBudget).isEqualTo(MapRenderBudget.Reduced)
         assertThat(plan.allowSecondCamera).isFalse()
-        assertThat(plan.previewFrameRateCap).isEqualTo(24)
         assertThat(plan.locationIntervalMs).isGreaterThan(normal.locationIntervalMs)
         assertThat(plan.weatherRefreshMinutes).isGreaterThan(normal.weatherRefreshMinutes)
         assertThat(plan.reduceUiAnimation).isTrue()
+        // The display goes first: it costs real power and records nothing.
+        assertThat(plan.dimDisplay).isTrue()
+        assertThat(plan.maxSegmentSeconds).isNull()
 
         // Nothing is worth alarming the driver about yet.
         assertThat(plan.warnUser).isFalse()
@@ -393,40 +398,63 @@ class ThermalPolicyTest {
     }
 
     @Test
-    fun `High reduces recording cost stops the map and tells the driver`() {
+    fun `High reduces recording cost but keeps the resolution, stops the map and tells the driver`() {
         val plan = planFor(ThermalLevel.High)
-        assertThat(plan.qualityStepDown).isGreaterThan(0)
-        assertThat(plan.frameRateCap).isNotNull()
-        assertThat(plan.frameRateCap!!).isGreaterThan(0)
-        assertThat(plan.bitrateScale).isLessThan(1.0f)
-        assertThat(plan.bitrateScale).isGreaterThan(0f)
+        // Resolution is what makes a plate readable, so High pays with everything else first.
+        assertThat(plan.qualityStepDown).isEqualTo(0)
+        assertThat(plan.qualityCeiling).isNull()
+        assertThat(plan.frameRateCap).isEqualTo(24)
+        assertThat(plan.bitrateScale).isEqualTo(0.85f)
         assertThat(plan.mapRenderBudget).isAnyOf(MapRenderBudget.Frozen, MapRenderBudget.Disabled)
         assertThat(plan.allowSecondCamera).isFalse()
         assertThat(plan.allowStabilisation).isFalse()
         assertThat(plan.allowNightAssist).isFalse()
+        assertThat(plan.dimDisplay).isTrue()
         assertThat(plan.warnUser).isTrue()
         assertThat(plan.userMessage).isNotNull()
+        assertThat(plan.userMessage).contains("full resolution")
 
-        // The overlay is a timestamp/GPS burn-in: evidentially useful, so it survives High.
-        assertThat(plan.allowVideoOverlay).isTrue()
+        // The overlay's per-frame GPU pass goes at High now, in exchange for the resolution.
+        assertThat(plan.allowVideoOverlay).isFalse()
+        // Clips stay at the driver's length; High is not a shutdown risk.
+        assertThat(plan.maxSegmentSeconds).isNull()
     }
 
     @Test
-    fun `Critical is strictly more aggressive than High on every numeric axis`() {
+    fun `only Critical ever changes the recorded resolution`() {
+        for (level in ThermalLevel.entries) {
+            val plan = planFor(level)
+            assertWithMessage(level.label).that(plan.qualityCeiling).isNull()
+            if (level != ThermalLevel.Critical) {
+                assertWithMessage(level.label).that(plan.qualityStepDown).isEqualTo(0)
+            }
+        }
+        assertThat(planFor(ThermalLevel.Critical).qualityStepDown).isEqualTo(2)
+    }
+
+    @Test
+    fun `Critical is at least as aggressive as High on every axis and stricter on resolution`() {
         val high = planFor(ThermalLevel.High)
         val plan = planFor(ThermalLevel.Critical)
 
         assertThat(plan.qualityStepDown).isGreaterThan(high.qualityStepDown)
         assertThat(plan.bitrateScale).isLessThan(high.bitrateScale)
-        assertThat(plan.frameRateCap!!).isLessThan(high.frameRateCap!!)
-        assertThat(plan.previewFrameRateCap!!).isLessThan(high.previewFrameRateCap!!)
+        assertThat(plan.frameRateCap!!).isAtMost(high.frameRateCap!!)
         assertThat(plan.locationIntervalMs).isGreaterThan(high.locationIntervalMs)
         assertThat(plan.weatherRefreshMinutes).isGreaterThan(high.weatherRefreshMinutes)
 
         assertThat(plan.allowVideoOverlay).isFalse()
+        assertThat(plan.dimDisplay).isTrue()
         assertThat(plan.mapRenderBudget).isEqualTo(MapRenderBudget.Disabled)
         assertThat(plan.warnUser).isTrue()
         assertThat(plan.userMessage).isNotNull()
+    }
+
+    @Test
+    fun `Critical keeps clips to a minute so a thermal shutdown loses little`() {
+        assertThat(planFor(ThermalLevel.Critical).maxSegmentSeconds).isEqualTo(60)
+        assertThat(ThermalPolicy.CRITICAL_MAX_SEGMENT_SECONDS).isEqualTo(60)
+        assertThat(planFor(ThermalLevel.Critical).userMessage).contains("one-minute clips")
     }
 
     @Test
@@ -482,10 +510,11 @@ class ThermalPolicyTest {
             assertWithMessage("weatherRefreshMinutes $step").that(current.weatherRefreshMinutes)
                 .isAtLeast(previous.weatherRefreshMinutes)
             // null == unlimited, i.e. the loosest possible cap.
-            assertWithMessage("previewFrameRateCap $step").that(current.previewFrameRateCap ?: Int.MAX_VALUE)
-                .isAtMost(previous.previewFrameRateCap ?: Int.MAX_VALUE)
             assertWithMessage("frameRateCap $step").that(current.frameRateCap ?: Int.MAX_VALUE)
                 .isAtMost(previous.frameRateCap ?: Int.MAX_VALUE)
+            assertWithMessage("maxSegmentSeconds $step").that(current.maxSegmentSeconds ?: Int.MAX_VALUE)
+                .isAtMost(previous.maxSegmentSeconds ?: Int.MAX_VALUE)
+            assertWithMessage("dimDisplay $step").that(current.dimDisplay || !previous.dimDisplay).isTrue()
             // Permissions are monotone too: once withdrawn, never granted back by more heat.
             assertThat(!current.allowSecondCamera || previous.allowSecondCamera).isTrue()
             assertThat(!current.allowStabilisation || previous.allowStabilisation).isTrue()
@@ -534,10 +563,10 @@ class ThermalPolicyTest {
             "weatherRefreshMinutes" to base.copy(weatherRefreshMinutes = 120),
             "userMessage" to base.copy(userMessage = "Device is hot."),
             "warnUser" to base.copy(warnUser = true),
-            "previewFrameRateCap" to base.copy(previewFrameRateCap = 10),
+            "dimDisplay" to base.copy(dimDisplay = true),
+            "maxSegmentSeconds" to base.copy(maxSegmentSeconds = 60),
             "mapRenderBudget" to base.copy(mapRenderBudget = MapRenderBudget.Disabled),
             "reduceUiAnimation" to base.copy(reduceUiAnimation = true),
-            "detachPreviewWhenHidden" to base.copy(detachPreviewWhenHidden = false),
             "allowNightAssist" to base.copy(allowNightAssist = false),
             "level" to base.copy(level = ThermalLevel.Critical),
         )

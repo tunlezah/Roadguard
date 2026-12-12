@@ -6,6 +6,9 @@ package io.github.tunlezah.roadguard.power
  * @param plugType one of [PlugType]; a dashcam is normally on vehicle USB, so a transition to
  *   [PlugType.None] usually means the ignition has been switched off.
  * @param temperatureC battery temperature, used only as a labelled fallback thermal signal.
+ * @param isLevelFalling the battery level's most recent change, since charging last started or
+ *   stopped, was downward ([BatteryTrend]). It is what tells a charger too weak to keep up from one
+ *   that is actually charging. False when the level has not changed yet.
  */
 data class PowerState(
     val batteryPercent: Int? = null,
@@ -13,6 +16,7 @@ data class PowerState(
     val plugType: PlugType = PlugType.Unknown,
     val temperatureC: Float? = null,
     val isPowerSaveMode: Boolean = false,
+    val isLevelFalling: Boolean = false,
 ) {
     val isOnExternalPower: Boolean get() = plugType != PlugType.None && plugType != PlugType.Unknown
 }
@@ -45,6 +49,9 @@ sealed interface PowerAction {
     /** Drop to the battery-safe profile but keep recording. */
     data object BatterySafeProfile : PowerAction
 
-    /** Battery is nearly flat; stop to avoid an unclean shutdown mid-segment. */
+    /**
+     * Battery is nearly flat -- on battery, or on a charger that is losing ground -- so stop to
+     * avoid an unclean shutdown mid-segment.
+     */
     data class StopForLowBattery(val batteryPercent: Int) : PowerAction
 }

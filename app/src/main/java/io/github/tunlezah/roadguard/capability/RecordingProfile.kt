@@ -1,18 +1,22 @@
 package io.github.tunlezah.roadguard.capability
 
+import io.github.tunlezah.roadguard.settings.BitrateSetting
 import io.github.tunlezah.roadguard.settings.FrameRateSetting
 import io.github.tunlezah.roadguard.settings.QualitySetting
 import io.github.tunlezah.roadguard.settings.Settings
 import io.github.tunlezah.roadguard.settings.TriState
 import io.github.tunlezah.roadguard.thermal.ThermalPlan
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
  * A concrete recording configuration: exactly what the recorder will ask CameraX for.
  *
  * @param cameraXQuality the CameraX `Quality` constant name (`SD`, `HD`, `FHD`, `UHD`).
- * @param targetBitrateBps 0 means "let the device decide", which is the safe default; a
- *   non-zero value is only set when Roadguard is deliberately reducing bitrate.
+ * @param targetBitrateBps the encoder bitrate Roadguard asks for, from the driver's
+ *   [BitrateSetting] (see [RecordingProfileSelector.tableBitrate]). 0 means "let the device
+ *   decide": [BitrateSetting.DeviceDefault] with no thermal reduction, and every
+ *   [RecordingProfileSelector.safeFallbacks] profile.
  * @param rationale plain-English reasons this profile was chosen, surfaced in Diagnostics so
  *   a user can see *why* Auto picked what it picked.
  */
@@ -80,12 +84,27 @@ data class RecordingProfile(
  *
  * ### What "Auto" means here
  *
- * Auto is **not** "the highest thing the hardware admits to". It is the highest quality that
- * a device of this tier can be expected to sustain for hours without dropping frames or
- * cooking itself. That is why the ladder tops out at 1080p30 even on a [DeviceTier.Capable]
- * device: 4K recording on a phone is a well-known thermal cliff, and the specification is
- * explicit that a slightly lower-quality reliable recording beats a theoretically better one
- * that overheats. A user who wants more can select it manually, and is warned.
+ * Auto is **not** "the highest thing the hardware admits to". It is 1080p30 on every tier,
+ * because that is the balance between the two things a dashcam is for. A number plate needs
+ * pixels across it before it needs bits: with a phone's main camera (roughly 70 degrees across)
+ * 1080p puts about 59 px across a plate 10 m ahead, and 720p about 39 px -- around the least a
+ * person can read. So 1080p reads plates to roughly 15 m and 720p to under 10 m. 4K roughly
+ * doubles the range but costs about three times the bits and is a well-known thermal cliff on a
+ * phone, so Auto never chooses it; a user who wants it can select it manually, and is warned.
+ * These are engineering figures, reasoned rather than measured on this app.
+ *
+ * 1080p is still subject to the camera listing it and a **hardware** encoder confirming 1080p at
+ * 30 fps; without that confirmation Auto records 720p. Battery-safe mode caps it at 720p, and
+ * thermal Critical steps it down.
+ *
+ * ### Bitrate
+ *
+ * The driver's [BitrateSetting] picks a figure from [tableBitrate]. `Balanced`, the default,
+ * gives 1080p30 8 Mbps where a phone's own encoder profile typically asks for 17-20 Mbps: a 5 GB
+ * loop then holds about 83 minutes instead of 35-40, and 8 Mbps is the conventional floor for
+ * plates that stay readable in motion with hardware H.264. `DeviceDefault` hands the choice back
+ * to the phone. Thermal [ThermalPlan.bitrateScale] multiplies whichever figure applies, and the
+ * result is held inside the range the encoder reports.
  *
  * Pure and Android-free, so the whole decision table is unit tested.
  */
@@ -99,9 +118,16 @@ object RecordingProfileSelector {
         Rung("SD", Resolution(720, 480)),
     )
 
-    /** The best rung Auto will choose per tier. Everything above must be selected by hand. */
+    /**
+     * The best rung Auto will choose per tier. Everything above must be selected by hand.
+     *
+     * The same on every tier: 1080p is what keeps a plate readable at a useful distance, and a
+     * Baseline device that cannot sustain it is caught by the hardware-encoder check in [autoRung]
+     * rather than by its tier. Kept per tier so a tier can be held lower again if a real phone
+     * shows the need.
+     */
     private val AUTO_CEILING: Map<DeviceTier, String> = mapOf(
-        DeviceTier.Baseline to "HD",
+        DeviceTier.Baseline to "FHD",
         DeviceTier.Standard to "FHD",
         DeviceTier.Capable to "FHD",
     )
@@ -132,8 +158,7 @@ object RecordingProfileSelector {
 
         // 1. Start from what the user asked for.
         val requestedRung = when (settings.quality) {
-            QualitySetting.Auto -> LADDER.first { it.name == (AUTO_CEILING[tier] ?: "HD") }
-                .also { rationale += "Auto caps this tier at ${it.name} for sustained recording" }
+            QualitySetting.Auto -> autoRung(tier, capabilities, codec, rationale)
 
             QualitySetting.Uhd2160p -> LADDER.first { it.name == "UHD" }
                 .also { rationale += "2160p selected manually; expect extra heat and storage use" }
@@ -173,15 +198,16 @@ object RecordingProfileSelector {
             cappedFps
         }
 
-        // 5. Bitrate: only overridden when Roadguard is deliberately reducing it.
-        val bitrate = if (thermalPlan.bitrateScale < 1.0f) {
-            val nominal = nominalBitrate(achievable.resolution, frameRate, codec)
-            (nominal * thermalPlan.bitrateScale).roundToInt().also {
-                rationale += "Bitrate scaled to ${thermalPlan.bitrateScale} (${it / 1_000_000f} Mbps) for thermal headroom"
-            }
-        } else {
-            0
-        }
+        // 5. Bitrate: the driver's setting, scaled for heat, held inside what the encoder accepts.
+        val bitrate = chooseBitrate(
+            setting = settings.bitrate,
+            rung = achievable,
+            frameRate = frameRate,
+            codec = codec,
+            thermalPlan = thermalPlan,
+            encoderRange = capabilities.encoderFor(codec)?.bitrateRange,
+            rationale = rationale,
+        )
 
         val stabilisation = resolveStabilisation(settings, camera, tier, thermalPlan, rationale)
         val nightAssist = settings.nightAssist != TriState.Off && thermalPlan.allowNightAssist &&
@@ -376,19 +402,126 @@ object RecordingProfileSelector {
     }
 
     /**
-     * A nominal bitrate for a resolution/frame rate, used only when Roadguard is reducing
-     * bitrate on purpose.
+     * The starting rung for Auto: the tier's ceiling, provided a hardware encoder for [codec]
+     * confirms it at 30 fps.
      *
-     * Derived from bits per pixel per frame rather than a lookup table so it scales sensibly
-     * across the ladder: 0.10 bpp for H.264 and 0.07 bpp for HEVC are mid-range values for
-     * "legible detail in a moving scene". `docs/benchmarking.md` records how to replace these
-     * with measured figures.
+     * The tier scorer files a phone with no hardware encoder confirmed at 1080p30 under
+     * [DeviceTier.Baseline]; Auto must not then ask that phone for 1080p on the strength of a
+     * software encoder or an empty encoder list (before probing finishes). 720p and below are not
+     * checked here, as before: [firstAchievable] still walks down from whatever is chosen.
      */
-    fun nominalBitrate(resolution: Resolution?, frameRate: Int, codec: String): Int {
-        val pixels = resolution?.pixels ?: (1280L * 720)
-        val bitsPerPixel = if (codec == VideoMimeTypes.HEVC) 0.07 else 0.10
-        return (pixels * frameRate * bitsPerPixel).roundToInt().coerceAtLeast(1_000_000)
+    private fun autoRung(
+        tier: DeviceTier,
+        capabilities: DeviceCapabilities,
+        codec: String,
+        rationale: MutableList<String>,
+    ): Rung {
+        val ceiling = LADDER.first { it.name == (AUTO_CEILING[tier] ?: "FHD") }
+        val hdIndex = LADDER.indexOfFirst { it.name == "HD" }
+        if (LADDER.indexOf(ceiling) < hdIndex) {
+            val confirmed = capabilities.encoders.any {
+                it.mimeType == codec && it.hardwareAccelerated && it.supports(ceiling.resolution, 30)
+            }
+            if (!confirmed) {
+                rationale += "Auto uses HD: no hardware encoder is confirmed at ${ceiling.name} 30 fps"
+                return LADDER[hdIndex]
+            }
+        }
+        rationale += "Auto caps this tier at ${ceiling.name} for sustained recording"
+        return ceiling
     }
+
+    private fun chooseBitrate(
+        setting: BitrateSetting,
+        rung: Rung,
+        frameRate: Int,
+        codec: String,
+        thermalPlan: ThermalPlan,
+        encoderRange: LongRange?,
+        rationale: MutableList<String>,
+    ): Int {
+        val scale = thermalPlan.bitrateScale.coerceIn(0f, 1f)
+        val base = tableBitrate(setting, rung.name, frameRate, codec)
+        val chosen: Int = when {
+            base != null -> base
+            scale >= 1f -> {
+                rationale += "Bitrate left to the phone's own encoder profile (${setting.label})"
+                return 0
+            }
+
+            // DeviceDefault under heat. Roadguard does not learn the phone's own bitrate for a
+            // quality (DeviceCapabilities carries no such figure), so the base is twice Balanced:
+            // close to what phones typically choose at 1080p30, and never a figure derived from a
+            // bits-per-pixel guess that could undercut Balanced and make a hot phone's footage
+            // worse than the default's.
+            else -> 2 * (tableBitrate(BitrateSetting.Balanced, rung.name, frameRate, codec) ?: 0)
+        }
+        var bitrate = chosen
+        if (base != null) {
+            rationale += "Bitrate ${mbps(bitrate)} Mbps (${setting.label}, ${rung.name} at $frameRate fps)"
+        }
+        if (scale < 1f) {
+            bitrate = (chosen * scale.toDouble()).roundToInt()
+            rationale += "Bitrate scaled to $scale (${mbps(bitrate)} Mbps) for thermal level ${thermalPlan.level.label}"
+        }
+        val range = encoderRange?.takeIf { !it.isEmpty() && it.first > 0 }
+        if (range != null) {
+            val held = bitrate.toLong().coerceIn(range).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            if (held != bitrate) {
+                rationale += "Encoder accepts ${mbps(range.first)}-${mbps(range.last)} Mbps; bitrate held at ${mbps(held)} Mbps"
+                bitrate = held
+            }
+        }
+        return bitrate
+    }
+
+    private fun mbps(bps: Number): String = "%.1f".format(java.util.Locale.ROOT, bps.toDouble() / 1_000_000)
+
+    /**
+     * The bitrate a [BitrateSetting] asks for, in bits per second, or null for
+     * [BitrateSetting.DeviceDefault], which leaves the choice to the phone.
+     *
+     * The figures are for H.264 at 30 fps, by CameraX quality:
+     *
+     * | Setting    | SD (480p) | HD (720p) | FHD (1080p) | UHD (2160p) |
+     * |------------|-----------|-----------|-------------|-------------|
+     * | `Economy`  | 1.8       | 3.5       | 6           | 18          |
+     * | `Balanced` | 2.5       | 5         | 8           | 24          |
+     *
+     * Mbps. Other frame rates scale by `(fps / 30)^0.75` -- motion between frames is smaller at a
+     * higher rate, so each extra frame costs less than the last (24 fps is about x0.85, 60 fps
+     * about x1.68). HEVC needs about 0.7 times the bits of H.264 for the same picture. These are
+     * engineering figures (dedicated dashcams record 1080p at 8-12 Mbps), not measurements from
+     * this app; `DeviceDefault` remains one setting away.
+     */
+    fun tableBitrate(setting: BitrateSetting, cameraXQuality: String, frameRate: Int, codec: String): Int? {
+        val table = when (setting) {
+            BitrateSetting.Economy -> ECONOMY_BPS
+            BitrateSetting.Balanced -> BALANCED_BPS
+            BitrateSetting.DeviceDefault -> return null
+        }
+        // A quality name this table does not know is treated as 720p, the ladder's middle.
+        val at30 = table[cameraXQuality] ?: table.getValue("HD")
+        val fpsFactor = (frameRate.coerceAtLeast(1) / 30.0).pow(0.75)
+        val codecFactor = if (codec == VideoMimeTypes.HEVC) HEVC_FACTOR else 1.0
+        return (at30 * fpsFactor * codecFactor).roundToInt()
+    }
+
+    private val ECONOMY_BPS: Map<String, Int> = mapOf(
+        "SD" to 1_800_000,
+        "HD" to 3_500_000,
+        "FHD" to 6_000_000,
+        "UHD" to 18_000_000,
+    )
+
+    private val BALANCED_BPS: Map<String, Int> = mapOf(
+        "SD" to 2_500_000,
+        "HD" to 5_000_000,
+        "FHD" to 8_000_000,
+        "UHD" to 24_000_000,
+    )
+
+    private const val HEVC_FACTOR = 0.7
 
     private data class Rung(val name: String, val resolution: Resolution)
 }
