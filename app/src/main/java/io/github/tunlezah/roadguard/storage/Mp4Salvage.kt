@@ -1,5 +1,6 @@
 package io.github.tunlezah.roadguard.storage
 
+import android.media.MediaMetadataRetriever
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -29,7 +30,9 @@ import kotlin.math.abs
  *   index -- exactly what is missing. For H.264 it is rebuilt from parameter sets found in the
  *   media itself when the encoder put them there; otherwise, and always for HEVC, it is copied
  *   verbatim from a *donor*: a complete clip recorded with the same codec and frame size, which
- *   the same encoder configured the same way.
+ *   the same encoder configured the same way. HEVC parameter sets found in the media itself are
+ *   not used to build a configuration, so an HEVC clip with no donor is refused even when its
+ *   own VPS, SPS and PPS are there.
  * * **Timing**: a constant frame rate, the one the recording was asked for. Cameras deliver
  *   frames at a slightly varying rate, so the rebuilt clip's timing is approximate -- frame N is
  *   placed at N / rate seconds -- and its length can differ from the real one by the drift that
@@ -40,7 +43,10 @@ import kotlin.math.abs
  * The source is only ever read. The result is written under a temporary name beside its final
  * place, synced, checked -- its own box structure first, then [Mp4Inspector], which on a phone
  * means the platform's own media reader must describe it with the expected frame size and length
- * -- and only then renamed into place. Any doubt is a refusal, and a refusal leaves the source
+ * and, when the configuration was borrowed from a donor, must decode a picture from it -- and only
+ * then renamed into place. A donor's parameter sets are the encoder's usual ones, not necessarily
+ * the stream's: if they differ in anything decoding depends on, the copy would read as the right
+ * size and length and still not play. Any doubt is a refusal, and a refusal leaves the source
  * where the caller put it (in quarantine): an audio track expected, a codec other than H.264 or
  * HEVC, bytes that do not parse as length-prefixed NAL units, B slices (with frame reordering a
  * constant-rate timeline would put frames in the wrong place), no decoder configuration from
@@ -123,6 +129,8 @@ object Mp4Salvage {
      * @param freeBytes free space of a directory; a parameter so tests can make the volume full.
      * @param validate the final check of the written file. On a phone, [Mp4Inspector.inspect] asks
      *   the platform's media reader to describe it.
+     * @param decodesFrame whether a picture can be decoded from the written file; asked only when
+     *   its configuration came from a donor. On a phone, [platformDecodesFrame].
      */
     fun salvage(
         source: File,
@@ -131,10 +139,11 @@ object Mp4Salvage {
         donors: List<File>,
         freeBytes: (File) -> Long = { it.usableSpace },
         validate: (File) -> Mp4Verdict = Mp4Inspector::inspect,
+        decodesFrame: (File) -> Boolean = ::platformDecodesFrame,
     ): Outcome {
         val work = workFileFor(target)
         return try {
-            salvageOrThrow(source, target, work, spec, donors, freeBytes, validate)
+            salvageOrThrow(source, target, work, spec, donors, freeBytes, validate, decodesFrame)
         } catch (refusal: Refusal) {
             work.delete()
             Log.i(TAG, "not salvaged: ${source.name}: ${refusal.message}")
@@ -144,6 +153,24 @@ object Mp4Salvage {
             work.delete()
             Log.w(TAG, "salvage of ${source.name} failed", failure)
             Outcome.Refused("could not be read as video: ${failure.message ?: failure.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Whether the platform decodes a picture from [file]: the first key frame, as a bitmap. Any
+     * failure is a no.
+     */
+    fun platformDecodesFrame(file: File): Boolean {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            (frame != null).also { frame?.recycle() }
+        } catch (throwable: Throwable) {
+            Log.w(TAG, "could not decode a frame of ${file.name}: ${throwable.message}")
+            false
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
@@ -159,6 +186,7 @@ object Mp4Salvage {
         donors: List<File>,
         freeBytes: (File) -> Long,
         validate: (File) -> Mp4Verdict,
+        decodesFrame: (File) -> Boolean,
     ): Outcome.Salvaged {
         // ── What the recording was ────────────────────────────────────────────────────────
         if (spec.hasAudio) refuse("the clip has an audio track, and only video-only clips can be rebuilt")
@@ -215,9 +243,9 @@ object Mp4Salvage {
         if (stream.sampleCount < spec.frameRate) refuse("only ${stream.sampleCount} frame(s), under a second of video")
 
         // ── Decoder configuration ─────────────────────────────────────────────────────────
+        val borrowed = !(codec == Codec.Avc && stream.sps.isNotEmpty() && stream.pps.isNotEmpty())
         val (sampleEntry, configSource) = when {
-            codec == Codec.Avc && stream.sps.isNotEmpty() && stream.pps.isNotEmpty() ->
-                avcSampleEntry(spec.widthPx, spec.heightPx, stream.sps, stream.pps) to "in-band parameter sets"
+            !borrowed -> avcSampleEntry(spec.widthPx, spec.heightPx, stream.sps, stream.pps) to "in-band parameter sets"
             donor != null -> donor.second.bytes to donor.first
             else -> refuse("no parameter sets in the media and no complete clip with the same settings to borrow them from")
         }
@@ -255,6 +283,10 @@ object Mp4Salvage {
                 }
             }
             else -> refuse("the rebuilt clip is not playable: ${verdict.summary}")
+        }
+        // The stream's own parameter sets describe it by definition; a donor's only usually do.
+        if (borrowed && !runCatching { decodesFrame(work) }.getOrDefault(false)) {
+            refuse("the rebuilt clip could not be decoded with the borrowed configuration")
         }
 
         if (!work.renameTo(target)) refuse("could not move the rebuilt clip into place")

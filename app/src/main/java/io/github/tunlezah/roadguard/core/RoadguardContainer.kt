@@ -321,15 +321,22 @@ class RoadguardContainer(private val appContext: Context) {
         powerMonitor.start()
         io.github.tunlezah.roadguard.recording.PowerStartPrompter.startFor(appContext, this)
         applicationScope.launch {
+            // From the persisted settings below; phase two runs only once they have been read.
+            var loopBudgetBytes = 0L
+            var phaseOne: ReconcileReport? = null
             try {
                 // Wait for the settings actually persisted on disk. The hot [settings] StateFlow
                 // reports the compiled-in defaults until DataStore's first read lands, and those
                 // defaults say "internal storage": reconciling against the wrong volume would treat
                 // every file on the chosen one as gone and drop its index rows.
                 val loaded = settingsRepository.settings.first()
+                loopBudgetBytes = loaded.loopBudgetBytes
                 storageManager.useVolume(loaded.storageVolumeId)
+                // Phase one: the index only. Clips that need salvaging are quarantined and left
+                // for phase two, which copies whole files and must not hold up the recorder.
                 runCatching { storageReconciler.reconcile(sessionStartedAtEpochMs = processStartedAtEpochMs) }
                     .onSuccess { report ->
+                        phaseOne = report
                         lastReconcileReport = report
                         lastReconcileAtEpochMs = System.currentTimeMillis()
                     }
@@ -348,6 +355,28 @@ class RoadguardContainer(private val appContext: Context) {
                 // Whatever happened, the recorder must not wait for this any longer.
                 startupRepair.complete(Unit)
             }
+
+            // Phase two: salvage, with the recorder already free to start. Diagnostics shows the
+            // phase-one report (salvages "pending") until this replaces it with the final one.
+            val report = phaseOne ?: return@launch
+            if (report.salvagePending == 0) return@launch
+            runCatching { storageReconciler.salvagePending() }
+                .onSuccess { final ->
+                    if (final != null) {
+                        lastReconcileReport = final
+                        lastReconcileAtEpochMs = System.currentTimeMillis()
+                    }
+                }
+                .onFailure { failure ->
+                    Log.e(TAG, "start-up salvage failed", failure)
+                    lastReconcileReport = report.copy(
+                        notes = report.notes + "the salvage pass failed before it finished: " +
+                            (failure.message ?: failure.javaClass.simpleName),
+                    )
+                    lastReconcileAtEpochMs = System.currentTimeMillis()
+                }
+            // Every pending clip was salvaged or lost its row: the loop's figures have changed.
+            runCatching { storageManager.refresh(loopBudgetBytes) }
         }
     }
 
@@ -356,9 +385,14 @@ class RoadguardContainer(private val appContext: Context) {
 
         /**
          * The longest the recorder waits for start-up reconciliation before its first segment.
-         * Reconciliation normally takes well under a second; the bound is there so a pathological
-         * volume can delay recording, never prevent it. If it is ever hit, the reconciler still
-         * leaves this run's files alone ([StorageManager.isFromThisProcess]).
+         *
+         * The recorder waits only for phase one, [StorageReconciler.reconcile], which repairs the
+         * index and copies nothing; it normally takes well under a second. Salvaging clips that
+         * lost their index copies whole files, so it is phase two,
+         * [StorageReconciler.salvagePending], run after the recorder has been released. The bound
+         * is there so a pathological volume can delay recording, never prevent it. If it is ever
+         * hit, the reconciler still leaves this run's files alone
+         * ([StorageManager.isFromThisProcess]).
          */
         const val STARTUP_REPAIR_WAIT_MS = 10_000L
 

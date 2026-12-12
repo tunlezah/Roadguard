@@ -20,7 +20,8 @@ import java.io.File
  * was checked with ffmpeg in the build container; these tests need no ffmpeg.
  *
  * The final platform check ([Mp4Inspector.inspect] on a phone) is replaced here by a reader of the
- * written index, since a JVM has no media reader.
+ * written index, since a JVM has no media reader; the platform's decode of a frame, asked for a
+ * clip rebuilt with a donor's configuration, by a stand-in that says yes unless a test says no.
  */
 class Mp4SalvageTest {
 
@@ -140,7 +141,12 @@ class Mp4SalvageTest {
         val bytes = whole.copyOf((mdatOffset + 8).toInt()) + inBand + media
         val source = write("inband.mp4", withMdatSize(bytes, 0L))
 
-        val salvaged = salvage(source, donors = emptyList()) as Mp4Salvage.Outcome.Salvaged
+        // The stream's own parameter sets describe it: no decode is asked for.
+        val salvaged = salvage(
+            source,
+            donors = emptyList(),
+            decodesFrame = { error("a clip rebuilt from its own parameter sets is not decoded") },
+        ) as Mp4Salvage.Outcome.Salvaged
 
         assertThat(salvaged.configSource).isEqualTo("in-band parameter sets")
         assertThat(salvaged.frames).isEqualTo(59)
@@ -235,6 +241,47 @@ class Mp4SalvageTest {
     }
 
     @Test
+    fun `a clip rebuilt with a donor's configuration that decodes no frame is refused and nothing is left behind`() {
+        val source = cut()
+        val before = source.readBytes()
+        val target = File(folder.root, "out/rebuilt.mp4")
+        var asked = 0
+
+        val outcome = salvage(source, target = target, donors = listOf(donor()), decodesFrame = { asked++; false })
+
+        assertThat(asked).isEqualTo(1)
+        assertThat((outcome as Mp4Salvage.Outcome.Refused).reason)
+            .isEqualTo("the rebuilt clip could not be decoded with the borrowed configuration")
+        assertThat(target.exists()).isFalse()
+        assertThat(Mp4Salvage.workFileFor(target).exists()).isFalse()
+        assertThat(source.readBytes()).isEqualTo(before)
+    }
+
+    @Test
+    fun `a decoder that fails outright refuses a clip rebuilt with a donor's configuration`() {
+        val target = File(folder.root, "out/rebuilt.mp4")
+
+        val outcome = salvage(cut(), target = target, donors = listOf(donor()), decodesFrame = { throw IllegalStateException("codec") })
+
+        assertThat((outcome as Mp4Salvage.Outcome.Refused).reason).contains("borrowed configuration")
+        assertThat(target.exists()).isFalse()
+        assertThat(Mp4Salvage.workFileFor(target).exists()).isFalse()
+    }
+
+    @Test
+    fun `a clip rebuilt with a donor's configuration that decodes a frame is salvaged`() {
+        val decoded = mutableListOf<File>()
+
+        val outcome = salvage(cut(), donors = listOf(donor()), decodesFrame = { decoded += it; true })
+
+        val salvaged = outcome as Mp4Salvage.Outcome.Salvaged
+        assertThat(salvaged.configSource).isEqualTo("donor.mp4")
+        // Decoded before it was moved into place: the unchecked copy, not the target.
+        assertThat(decoded).containsExactly(Mp4Salvage.workFileFor(salvaged.file))
+        assertMatchesOriginal(salvaged.file, frames = 59)
+    }
+
+    @Test
     fun `a check that reads another frame size is refused`() {
         val outcome = salvage(
             cut(),
@@ -268,9 +315,10 @@ class Mp4SalvageTest {
         donors: List<File> = listOf(donor()),
         freeBytes: (File) -> Long = { Long.MAX_VALUE / 2 },
         validate: (File) -> Mp4Verdict = ::readBack,
+        decodesFrame: (File) -> Boolean = { true },
     ): Mp4Salvage.Outcome {
         target.parentFile!!.mkdirs()
-        return Mp4Salvage.salvage(source, target, spec, donors, freeBytes, validate)
+        return Mp4Salvage.salvage(source, target, spec, donors, freeBytes, validate, decodesFrame)
     }
 
     private fun assertRefused(

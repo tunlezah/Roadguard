@@ -1,12 +1,18 @@
 package io.github.tunlezah.roadguard.storage
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import io.github.tunlezah.roadguard.data.EventEntity
+import io.github.tunlezah.roadguard.data.EventKind
+import io.github.tunlezah.roadguard.data.EventState
 import io.github.tunlezah.roadguard.data.RoadguardDatabase
 import io.github.tunlezah.roadguard.data.SegmentEntity
+import io.github.tunlezah.roadguard.data.TripEntity
+import io.github.tunlezah.roadguard.data.TripState
 import io.github.tunlezah.roadguard.map.PlaceLookup
 import io.github.tunlezah.roadguard.trip.PlaceNames
 import io.github.tunlezah.roadguard.trip.TripRepository
@@ -159,7 +165,7 @@ class StorageReconcilerTest {
         insert(row("RG_1.mp4", complete = false, startedAt = 1_000L))
         val file = writeTruncated("RG_1.mp4")
 
-        val report = reconciler.reconcile()
+        val report = reconcileAndSalvage()
 
         assertWithMessage(report.toString()).that(report.quarantined).isEqualTo(1)
         assertThat(database.segments().count()).isEqualTo(0)
@@ -176,7 +182,7 @@ class StorageReconcilerTest {
         writePlayable("RG_1.mp4")
         writeTruncated("RG_2.mp4")
 
-        val report = reconciler.reconcile()
+        val report = reconcileAndSalvage()
 
         assertWithMessage(report.toString()).that(report.quarantined).isEqualTo(1)
         assertThat(report.notes.single()).contains("lost with the power")
@@ -222,7 +228,7 @@ class StorageReconcilerTest {
         val whole = mp4(withIndex = true)
         File(storage.layout.recordings, "RG_2.mp4").writeBytes(whole.copyOf(whole.size - 4))
 
-        val report = reconciler.reconcile()
+        val report = reconcileAndSalvage()
 
         assertWithMessage(report.toString()).that(report.quarantined).isEqualTo(1)
         assertThat(database.segments().allFileNames()).containsExactly("RG_1.mp4")
@@ -283,8 +289,9 @@ class StorageReconcilerTest {
     // ── Clips with no index are salvaged ────────────────────────────────────────────────
     //
     // The salvaged copy is checked with Mp4Inspector, whose platform reader is a shadow here: a
-    // test declares what that reader will say about the copy by registering metadata for the
-    // path salvage writes it to before the check.
+    // test declares what that reader will say about the copy -- its metadata, and a decoded first
+    // frame -- by registering them for the path salvage writes it to before the check. Salvage is
+    // the second phase of start-up repair, so these tests run both phases, as the app does.
 
     @Test
     fun `an interrupted clip with no index is salvaged from a donor, and its original kept in quarantine`() = runTest {
@@ -294,7 +301,7 @@ class StorageReconcilerTest {
         val truncated = writeFixtureCut("RG_1.mp4")
         platformWillRead("RG_1.mp4")
 
-        val report = reconciler.reconcile()
+        val report = reconcileAndSalvage()
 
         assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(1)
         assertWithMessage(report.toString()).that(report.quarantined).isEqualTo(1)
@@ -319,7 +326,7 @@ class StorageReconcilerTest {
         writeFixtureCut("RG_1.mp4")
         platformWillRead("RG_1.mp4")
 
-        val report = reconciler.reconcile()
+        val report = reconcileAndSalvage()
 
         assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(0)
         assertWithMessage(report.toString()).that(report.quarantined).isEqualTo(1)
@@ -337,7 +344,7 @@ class StorageReconcilerTest {
         writeFixtureCut("RG_2.mp4")
         platformWillRead("RG_2.mp4")
 
-        val report = reconciler.reconcile()
+        val report = reconcileAndSalvage()
 
         assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(1)
         assertThat(report.notes.single()).contains("lost with the power")
@@ -355,7 +362,7 @@ class StorageReconcilerTest {
         writeFixtureCut("RG_lost.mp4")
         platformWillRead("RG_lost.mp4")
 
-        val report = reconciler.reconcile()
+        val report = reconcileAndSalvage()
 
         assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(1)
         val row = database.segments().byFileName("RG_lost.mp4")!!
@@ -376,6 +383,242 @@ class StorageReconcilerTest {
 
         assertThat(leftover.exists()).isFalse()
         assertThat(File(storage.layout.recordings, "RG_1.mp4").exists()).isTrue()
+    }
+
+    // ── Two phases: the index first, the copies after the recorder is released ──────────
+
+    @Test
+    fun `phase one copies nothing and keeps the rows of clips waiting for salvage, incomplete`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        recording("RG_0.mp4").writeBytes(fixture())
+        val finishedId = insert(salvageRow("RG_1.mp4", complete = true, startedAt = 5_000L))
+        val finishedCut = writeFixtureCut("RG_1.mp4")
+        platformWillRead("RG_1.mp4")
+        val interruptedId = insert(salvageRow("RG_2.mp4", complete = false, startedAt = 9_000L))
+        val interruptedCut = writeFixtureCut("RG_2.mp4")
+        platformWillRead("RG_2.mp4")
+
+        val report = reconciler.reconcile()
+
+        for ((name, cut, id) in listOf(Triple("RG_1.mp4", finishedCut, finishedId), Triple("RG_2.mp4", interruptedCut, interruptedId))) {
+            assertWithMessage(name).that(recording(name).exists()).isFalse()
+            assertWithMessage(name).that(Mp4Salvage.workFileFor(recording(name)).exists()).isFalse()
+            assertWithMessage(name).that(quarantined(name).readBytes()).isEqualTo(cut)
+            val row = database.segments().byFileName(name)!!
+            assertWithMessage(name).that(row.id).isEqualTo(id)
+            assertWithMessage(name).that(row.isComplete).isFalse()
+            assertWithMessage(name).that(row.profileLabel).isEqualTo("test")
+            assertWithMessage(report.toString())
+                .that(report.notes.single { it.startsWith(name) }).endsWith(StorageReconciler.SALVAGE_PENDING_NOTE)
+        }
+        assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(0)
+        assertWithMessage(report.toString()).that(report.salvagePending).isEqualTo(2)
+        assertWithMessage(report.toString()).that(report.quarantined).isEqualTo(2)
+        assertWithMessage(report.toString()).that(report.droppedRows).isEqualTo(0)
+        assertThat(report.summary()).contains("2 waiting to be salvaged")
+
+        val final = reconciler.salvagePending()!!
+
+        assertWithMessage(final.toString()).that(final.salvaged).isEqualTo(2)
+        assertWithMessage(final.toString()).that(final.salvagePending).isEqualTo(0)
+        assertThat(final.notes).hasSize(2)
+        assertThat(final.notes.none { it.contains(StorageReconciler.SALVAGE_PENDING_NOTE) }).isTrue()
+        assertThat(final.notes.single { it.startsWith("RG_1.mp4") }).contains("lost with the power")
+        assertThat(final.notes.single { it.startsWith("RG_1.mp4") }).contains("salvaged 59 frames")
+        assertThat(final.notes.single { it.startsWith("RG_2.mp4") }).contains("salvaged 59 frames")
+        for (name in listOf("RG_1.mp4", "RG_2.mp4")) {
+            val row = database.segments().byFileName(name)!!
+            assertThat(row.isComplete).isTrue()
+            assertThat(row.profileLabel).isEqualTo("test (recovered)")
+            assertThat(Mp4Inspector.hasWholeIndex(Mp4Inspector.topLevelBoxes(recording(name)))).isTrue()
+        }
+        // Taken once: a second call has nothing to do.
+        assertThat(reconciler.salvagePending()).isNull()
+    }
+
+    @Test
+    fun `a refusal in phase two drops the row and the trip it leaves empty`() = runTest {
+        val tripId = database.trips().insert(
+            TripEntity(startedAtEpochMs = 5_000L, endedAtEpochMs = 9_000L, state = TripState.Closed.name),
+        )
+        insert(salvageRow("RG_1.mp4", complete = false, startedAt = 5_000L).copy(hasAudio = true, tripId = tripId))
+        writeFixtureCut("RG_1.mp4")
+
+        val phaseOne = reconciler.reconcile()
+
+        // While the salvage is pending, the row holds its trip.
+        assertWithMessage(phaseOne.toString()).that(phaseOne.tripsPruned).isEqualTo(0)
+        assertThat(database.trips().byId(tripId)).isNotNull()
+        assertThat(database.segments().byFileName("RG_1.mp4")!!.tripId).isEqualTo(tripId)
+
+        val final = reconciler.salvagePending()!!
+
+        assertWithMessage(final.toString()).that(final.salvaged).isEqualTo(0)
+        assertThat(final.notes.single()).contains("not salvaged")
+        assertThat(final.notes.single()).contains("audio")
+        assertThat(database.segments().byFileName("RG_1.mp4")).isNull()
+        assertThat(database.trips().byId(tripId)).isNull()
+        assertWithMessage(final.toString()).that(final.tripsPruned).isEqualTo(1)
+        assertThat(quarantined("RG_1.mp4").exists()).isTrue()
+    }
+
+    @Test
+    fun `no more than the bound are salvaged in one start, oldest first, and the rest stay quarantined`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        recording("RG_0.mp4").writeBytes(fixture())
+        val names = (1..StorageReconciler.MAX_SALVAGES_PER_PASS + 1).map { "RG_$it.mp4" }
+        names.forEachIndexed { index, name ->
+            insert(salvageRow(name, complete = false, startedAt = 5_000L + index * 1_000L))
+            writeFixtureCut(name)
+            platformWillRead(name)
+        }
+
+        val phaseOne = reconciler.reconcile()
+        assertWithMessage(phaseOne.toString()).that(phaseOne.salvagePending).isEqualTo(names.size)
+
+        val final = reconciler.salvagePending()!!
+
+        assertWithMessage(final.toString()).that(final.salvaged).isEqualTo(StorageReconciler.MAX_SALVAGES_PER_PASS)
+        for (name in names.dropLast(1)) {
+            assertWithMessage(name).that(database.segments().byFileName(name)!!.profileLabel).isEqualTo("test (recovered)")
+            assertWithMessage(name).that(recording(name).exists()).isTrue()
+        }
+        val newest = names.last()
+        assertThat(database.segments().byFileName(newest)).isNull()
+        assertThat(recording(newest).exists()).isFalse()
+        assertThat(quarantined(newest).exists()).isTrue()
+        assertThat(final.notes.single { it.startsWith(newest) })
+            .contains("${StorageReconciler.MAX_SALVAGES_PER_PASS} clips already were this start")
+    }
+
+    @Test
+    fun `a second start over the same disk changes nothing`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        recording("RG_0.mp4").writeBytes(fixture())
+        insert(salvageRow("RG_1.mp4", complete = false, startedAt = 5_000L))
+        writeFixtureCut("RG_1.mp4")
+        platformWillRead("RG_1.mp4")
+        insert(salvageRow("RG_2.mp4", complete = false, startedAt = 6_000L).copy(hasAudio = true))
+        writeFixtureCut("RG_2.mp4")
+        writeFixtureCut("RG_lost.mp4")
+        platformWillRead("RG_lost.mp4")
+
+        val first = reconcileAndSalvage()
+        assertWithMessage(first.toString()).that(first.salvaged).isEqualTo(2)
+        // The file that had no row is grouped into a trip in the same start, as every row is.
+        assertThat(database.segments().byFileName("RG_lost.mp4")!!.tripId).isNotNull()
+        val rows = database.segments().recent(limit = 100)
+        val tripRows = database.trips().all()
+        val files = disk()
+
+        val phaseOne = reconciler.reconcile()
+
+        assertWithMessage(phaseOne.toString()).that(phaseOne.changedAnything).isFalse()
+        assertWithMessage(phaseOne.toString()).that(phaseOne.salvagePending).isEqualTo(0)
+        assertThat(reconciler.salvagePending()).isNull()
+        assertThat(database.segments().recent(limit = 100)).isEqualTo(rows)
+        assertThat(database.trips().all()).isEqualTo(tripRows)
+        assertThat(disk()).isEqualTo(files)
+    }
+
+    @Test
+    fun `a process that dies between the phases loses nothing at the next start`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        recording("RG_0.mp4").writeBytes(fixture())
+        insert(salvageRow("RG_1.mp4", complete = true, startedAt = 5_000L))
+        val cut = writeFixtureCut("RG_1.mp4")
+        reconciler.reconcile()
+        // The process dies here, part-way through writing the copy.
+        Mp4Salvage.workFileFor(recording("RG_1.mp4")).writeBytes(ByteArray(100))
+
+        // The next process: a fresh storage manager and reconciler over the same index and folders.
+        val nextStorage = StorageManager(
+            context,
+            database.segments(),
+            database.trips(),
+            initialLayout = StorageLayout(context, folder.root),
+        )
+        val places = object : PlaceLookup {
+            override val isAvailable: Boolean = false
+            override suspend fun resolve(latitude: Double, longitude: Double): PlaceNames? = null
+        }
+        val next = StorageReconciler(
+            nextStorage,
+            database.segments(),
+            database.events(),
+            TripRepository(database.trips(), database.segments(), nextStorage, places),
+        )
+        val report = reconcileAndSalvage(on = next)
+
+        // The original is still in quarantine, untouched; the unchecked copy is gone; and the row
+        // that waited for the salvage is dropped as a missing file rather than left pointing at one.
+        assertThat(quarantined("RG_1.mp4").readBytes()).isEqualTo(cut)
+        assertThat(storage.layout.quarantine.list()!!.toList()).containsExactly("RG_1.mp4")
+        assertThat(Mp4Salvage.workFileFor(recording("RG_1.mp4")).exists()).isFalse()
+        assertThat(recording("RG_1.mp4").exists()).isFalse()
+        assertThat(database.segments().byFileName("RG_1.mp4")).isNull()
+        assertWithMessage(report.toString()).that(report.droppedRows).isEqualTo(1)
+        assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(0)
+        for (row in database.segments().recent(limit = 100)) {
+            assertWithMessage(row.fileName).that(nextStorage.segmentFile(row).exists()).isTrue()
+        }
+    }
+
+    // ── Protection follows a clip into quarantine ───────────────────────────────────────
+
+    @Test
+    fun `an unsalvageable clip that overlaps an interrupted event keeps its protection in quarantine`() = runTest {
+        // The clip being written when the phone died, which began before the impact: only its
+        // last write says it holds the post-roll.
+        val impactAt = 1_000_000_000_000L
+        val eventId = interruptedEvent(impactAt)
+        insert(row("RG_1.mp4", complete = false, startedAt = impactAt - 60_000L))
+        writeTruncated("RG_1.mp4").setLastModified(impactAt + 5_000L)
+
+        val report = reconcileAndSalvage()
+
+        assertWithMessage(report.toString()).that(report.closedEvents).isEqualTo(1)
+        assertThat(database.segments().byFileName("RG_1.mp4")).isNull()
+        assertThat(quarantined("RG_1.mp4").exists()).isTrue()
+        assertThat(storage.hasProtectionSidecar("RG_1.mp4")).isTrue()
+        assertThat(storage.layout.protectionSidecar("RG_1.mp4").readText()).contains("\"eventId\": $eventId")
+    }
+
+    @Test
+    fun `an unsalvageable clip that overlaps no event goes to quarantine unprotected`() = runTest {
+        val impactAt = 1_000_000_000_000L
+        interruptedEvent(impactAt)
+        insert(row("RG_1.mp4", complete = false, startedAt = impactAt + 3_600_000L))
+        writeTruncated("RG_1.mp4").setLastModified(impactAt + 3_700_000L)
+
+        reconcileAndSalvage()
+
+        assertThat(database.segments().byFileName("RG_1.mp4")).isNull()
+        assertThat(quarantined("RG_1.mp4").exists()).isTrue()
+        assertThat(storage.hasProtectionSidecar("RG_1.mp4")).isFalse()
+    }
+
+    @Test
+    fun `a salvaged clip that overlaps an interrupted event is protected for the event, once`() = runTest {
+        val impactAt = 1_000_000_000_000L
+        val eventId = interruptedEvent(impactAt)
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = impactAt - 400_000L))
+        recording("RG_0.mp4").writeBytes(fixture())
+        insert(salvageRow("RG_1.mp4", complete = true, startedAt = impactAt - 1_000L))
+        writeFixtureCut("RG_1.mp4")
+        platformWillRead("RG_1.mp4")
+
+        val report = reconcileAndSalvage()
+
+        assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(1)
+        // Protected for its event directly, not counted again as recovered from a marker.
+        assertWithMessage(report.toString()).that(report.reprotected).isEqualTo(0)
+        val row = database.segments().byFileName("RG_1.mp4")!!
+        assertThat(row.isProtected).isTrue()
+        assertThat(row.protectionReason).isEqualTo("event $eventId")
+        assertThat(row.eventId).isEqualTo(eventId)
+        assertThat(storage.hasProtectionSidecar("RG_1.mp4")).isTrue()
+        assertThat(database.segments().byFileName("RG_0.mp4")!!.isProtected).isFalse()
     }
 
     // ── Orphaned clips are recovered, not hidden ──────────────────────────────────────────
@@ -418,7 +661,33 @@ class StorageReconcilerTest {
 
     // ── Fixtures ────────────────────────────────────────────────────────────────────────
 
+    /** Both phases of start-up repair, in the order the app runs them. */
+    private suspend fun reconcileAndSalvage(on: StorageReconciler = reconciler): ReconcileReport {
+        val phaseOne = on.reconcile()
+        return on.salvagePending() ?: phaseOne
+    }
+
     private suspend fun insert(segment: SegmentEntity): Long = database.segments().insert(segment)
+
+    private suspend fun interruptedEvent(detectedAt: Long): Long = database.events().insert(
+        EventEntity(
+            detectedAtEpochMs = detectedAt,
+            kind = EventKind.Impact.name,
+            confidence = 1f,
+            preEventSeconds = 10,
+            postEventSeconds = 10,
+            state = EventState.AwaitingPostRoll.name,
+        ),
+    )
+
+    private fun quarantined(name: String) = File(storage.layout.quarantine, name)
+
+    private fun recording(name: String) = File(storage.layout.recordings, name)
+
+    /** Every file under the storage root, with its contents, for "nothing changed" checks. */
+    private fun disk(): Map<String, List<Byte>> = folder.root.walkTopDown()
+        .filter { it.isFile }
+        .associate { it.relativeTo(folder.root).path to it.readBytes().toList() }
 
     private fun row(name: String, complete: Boolean, startedAt: Long) = SegmentEntity(
         fileName = name,
@@ -466,6 +735,8 @@ class StorageReconcilerTest {
         ShadowMediaMetadataRetriever.addMetadata(work, MediaMetadataRetriever.METADATA_KEY_DURATION, "3933")
         ShadowMediaMetadataRetriever.addMetadata(work, MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH, "160")
         ShadowMediaMetadataRetriever.addMetadata(work, MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT, "120")
+        // The fixture's configuration is borrowed from a donor, so salvage also has a frame decoded.
+        ShadowMediaMetadataRetriever.addFrame(work, 0L, Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
     }
 
     private fun writePlayable(name: String): File {
