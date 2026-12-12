@@ -2,6 +2,7 @@ package io.github.tunlezah.roadguard.storage
 
 import android.content.Context
 import android.os.StatFs
+import android.os.SystemClock
 import android.util.Log
 import io.github.tunlezah.roadguard.data.SegmentDao
 import io.github.tunlezah.roadguard.data.SegmentEntity
@@ -36,6 +37,10 @@ class StorageManager(
      * choice is applied by [useVolume]; tests hand in a folder of their own.
      */
     initialLayout: StorageLayout? = null,
+    /** Wall clock, for the age of quarantined files. A parameter so tests can move it. */
+    private val wallClock: () -> Long = System::currentTimeMillis,
+    /** Monotonic clock, for how often the quarantine age-out runs. */
+    private val elapsedClock: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private val _assessment = MutableStateFlow<StorageAssessment?>(null)
     val assessment: StateFlow<StorageAssessment?> = _assessment.asStateFlow()
@@ -168,8 +173,31 @@ class StorageManager(
             )
         }
 
-    /** Recomputes the assessment. Cheap enough to call once per segment, not per frame. */
+    /**
+     * Recomputes the assessment. Cheap enough to call once per segment, not per frame.
+     *
+     * This is also where quarantine is looked after, because it is the one call every path that
+     * decides about space goes through -- the recorder before each segment, the storage screen,
+     * start-up -- and quarantine's rules are about space:
+     *
+     *  * files held in quarantine longer than [StorageBudget.QUARANTINE_MAX_AGE_MS] are deleted,
+     *    checked at most once every [StorageBudget.QUARANTINE_CHECK_INTERVAL_MS]; and
+     *  * when the volume is so short of space that recording would be refused *even after the
+     *    loop has deleted everything it plans to*, the oldest quarantined files are deleted
+     *    instead (see [StorageBudget.quarantineShortfall]). The loop's own part of a shortfall is
+     *    left to [runCleanup], which offers quarantine only what its clips could not free.
+     */
     suspend fun refresh(requestedBudgetBytes: Long): StorageAssessment = withContext(Dispatchers.IO) {
+        maybeAgeOutQuarantine()
+        var assessment = evaluateNow(requestedBudgetBytes)
+        val shortfall = StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = assessment.bytesToFree)
+        if (shortfall > 0L && sacrificeQuarantine(shortfall).bytesFreed > 0L) {
+            assessment = evaluateNow(requestedBudgetBytes)
+        }
+        assessment.also { _assessment.value = it }
+    }
+
+    private suspend fun evaluateNow(requestedBudgetBytes: Long): StorageAssessment {
         val (total, free) = statsFor(layout.root)
         // The clip being written now is zero bytes in the index; count what is on the disk so the
         // loop total matches reality and trimming reacts to the space a live clip is really using.
@@ -177,7 +205,7 @@ class StorageManager(
         val protectedBytes = segments.protectedBytes()
         val mapBytes = directorySize(layout.maps)
         val rate = segments.measuredBytesPerSecond()
-        StorageBudget.evaluate(
+        return StorageBudget.evaluate(
             requestedBudgetBytes = requestedBudgetBytes,
             loopUsedBytes = loopBytes,
             protectedBytes = protectedBytes,
@@ -185,7 +213,7 @@ class StorageManager(
             freeBytes = free,
             volumeTotalBytes = total,
             measuredBytesPerSecond = rate,
-        ).also { _assessment.value = it }
+        )
     }
 
     /**
@@ -194,6 +222,11 @@ class StorageManager(
      * Protected segments are excluded by the SQL query itself, not filtered afterwards, so
      * there is no code path in which protected footage can reach the deleter. Every deletion
      * also removes the row, and a file that has already vanished is treated as success.
+     *
+     * "Oldest" is the order the clips were recorded in, as the index inserted them; see
+     * [SegmentDao.oldestUnprotected]. When the clips cannot free enough to keep recording -- all
+     * that is left is protected, or the newest two the plan always keeps -- quarantined files
+     * are offered next, and only for what the clips left short.
      */
     suspend fun runCleanup(assessment: StorageAssessment): CleanupOutcome = withContext(Dispatchers.IO) {
         if (!assessment.needsCleanup) return@withContext CleanupOutcome(0, 0L)
@@ -236,7 +269,114 @@ class StorageManager(
         }
         // A trip whose last clip has just left the loop takes its track with it.
         pruneEmptyTrips(touchedTrips)
-        CleanupOutcome(deletedFiles, freedBytes)
+
+        // Only now, with the loop's deletions done, does quarantine give anything up.
+        val shortfall = StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = freedBytes)
+        val sacrificed = if (shortfall > 0L) sacrificeQuarantine(shortfall) else QuarantineOutcome(0, 0L, 0)
+        CleanupOutcome(
+            filesDeleted = deletedFiles,
+            bytesFreed = freedBytes,
+            quarantineFilesDeleted = sacrificed.filesDeleted,
+            quarantineBytesFreed = sacrificed.bytesFreed,
+        )
+    }
+
+    // ── Quarantine ─────────────────────────────────────────────────────────────────────────
+
+    /** Guards every deletion in quarantine, so the recorder and the storage screen cannot race. */
+    private val quarantineLock = Any()
+
+    /** Monotonic time of the last age-out, or null when none has run in this process. */
+    @Volatile
+    private var lastQuarantineAgeOutAt: Long? = null
+
+    /** The files now in quarantine, with the facts the age-out and pressure rules go by. */
+    fun quarantinedFiles(): List<QuarantinedFile> =
+        quarantineFileList().map { QuarantinedFile(it.name, it.length(), it.lastModified()) }
+
+    /** Resolved without creating it: maintenance that finds no directory has nothing to do. */
+    private val quarantineDir: File get() = File(layout.root, StorageBucket.Quarantine.dirName)
+
+    private fun quarantineFileList(): List<File> =
+        quarantineDir.listFiles { file -> file.isFile }?.toList().orEmpty()
+
+    /**
+     * Whether automatic maintenance must leave a quarantined file alone.
+     *
+     * A clip can be protected -- by an impact, or by the user -- and still end up in quarantine,
+     * when the phone died before it was finalised. Its protection sidecar stays in the recordings
+     * directory under the clip's name. Protected footage is never deleted automatically, here as
+     * in the loop, so a quarantined file with a sidecar of the same name is skipped by the age-out
+     * and by the pressure trim. Only the user's own "delete unreadable files" removes it.
+     */
+    private fun isProtectedQuarantine(name: String): Boolean = hasProtectionSidecar(name)
+
+    private fun maybeAgeOutQuarantine() {
+        val now = elapsedClock()
+        if (!StorageBudget.quarantineAgeOutDue(lastQuarantineAgeOutAt, now)) return
+        lastQuarantineAgeOutAt = now
+        val removed = ageOutQuarantine()
+        if (removed.filesDeleted > 0) {
+            Log.i(TAG, "quarantine age-out deleted ${removed.filesDeleted} file(s), ${removed.bytesFreed} bytes")
+        }
+    }
+
+    /**
+     * Deletes quarantined files older than [StorageBudget.QUARANTINE_MAX_AGE_MS], by their
+     * modification time. Normally run from [refresh] on its own schedule; public for tests.
+     */
+    fun ageOutQuarantine(): QuarantineOutcome = synchronized(quarantineLock) {
+        val expired = StorageBudget.expiredQuarantine(quarantinedFiles(), wallClock())
+            .filterNot { isProtectedQuarantine(it.name) }
+        deleteQuarantined(expired.map { it.name })
+    }
+
+    private fun sacrificeQuarantine(shortfallBytes: Long): QuarantineOutcome = synchronized(quarantineLock) {
+        val eligible = quarantinedFiles().filterNot { isProtectedQuarantine(it.name) }
+        val chosen = StorageBudget.quarantineToSacrifice(eligible, shortfallBytes)
+        if (chosen.isEmpty()) return@synchronized QuarantineOutcome(0, 0L, 0)
+        deleteQuarantined(chosen.map { it.name }).also {
+            Log.w(TAG, "storage short by $shortfallBytes bytes after loop cleanup; deleted ${it.filesDeleted} quarantined file(s)")
+        }
+    }
+
+    /**
+     * Empties quarantine at the user's explicit request -- every file, protected or not, since the
+     * user is choosing to discard what Roadguard could not verify. The caller is responsible for
+     * the unlock and the confirmation.
+     *
+     * A protection sidecar left with no clip of its name in the recordings directory is removed
+     * with it, so a marker for footage that no longer exists does not linger.
+     */
+    fun deleteAllQuarantined(): QuarantineOutcome = synchronized(quarantineLock) {
+        val names = quarantineFileList().map { it.name }
+        deleteQuarantined(names).also {
+            for (name in names) {
+                if (File(quarantineDir, name).exists()) continue
+                if (hasProtectionSidecar(name) && !layout.file(StorageBucket.Recordings, name).exists()) {
+                    removeProtectionSidecar(name)
+                }
+            }
+        }
+    }
+
+    private fun deleteQuarantined(names: List<String>): QuarantineOutcome {
+        var files = 0
+        var bytes = 0L
+        var failed = 0
+        for (name in names) {
+            val file = File(quarantineDir, name)
+            if (!file.exists()) continue
+            val size = file.length()
+            if (file.delete()) {
+                files++
+                bytes += size
+            } else {
+                failed++
+                Log.w(TAG, "could not delete quarantined $name")
+            }
+        }
+        return QuarantineOutcome(files, bytes, failed)
     }
 
     /**
@@ -263,12 +403,10 @@ class StorageManager(
     /** Creates the file for a trip's GPX track. Never overwrites an existing file. */
     fun createTrackFile(startedAtEpochMs: Long): File {
         layout.ensureDirectories()
-        var candidate = StorageLayout.trackFileName(startedAtEpochMs, ::fileTimestamp)
-        var attempt = 0
-        while (File(layout.tracks, candidate).exists() && attempt < 100) {
-            attempt++
-            candidate = StorageLayout.trackFileName(startedAtEpochMs + attempt * 1_000L, ::fileTimestamp)
-        }
+        val candidate = firstFreeName(
+            isTaken = { File(layout.tracks, it).exists() },
+            nameFor = { attempt -> StorageLayout.trackFileName(startedAtEpochMs + attempt * 1_000L, ::fileTimestamp) },
+        )
         createdThisProcess += candidate
         return File(layout.tracks, candidate)
     }
@@ -289,17 +427,20 @@ class StorageManager(
     /**
      * Chooses the file for the next segment. Never overwrites an existing file.
      *
+     * The name carries the wall-clock start time and the session's sequence number, and both can
+     * repeat: the sequence restarts with every process, and a clock that jumps backwards lands on
+     * seconds that already have clips. A taken name steps the sequence on, and if even that runs
+     * out the name gets a numbered suffix -- the recorder would truncate whatever it was handed.
+     *
      * Does disk I/O (directory creation and existence checks), so callers keep it off the main
      * thread.
      */
     fun createSegmentFile(startedAtEpochMs: Long, sequence: Long): File {
         layout.ensureDirectories()
-        var candidate = StorageLayout.segmentFileName(startedAtEpochMs, sequence, ::fileTimestamp)
-        var attempt = 0
-        while (File(layout.recordings, candidate).exists() && attempt < 100) {
-            attempt++
-            candidate = StorageLayout.segmentFileName(startedAtEpochMs, sequence + attempt, ::fileTimestamp)
-        }
+        val candidate = firstFreeName(
+            isTaken = { File(layout.recordings, it).exists() },
+            nameFor = { attempt -> StorageLayout.segmentFileName(startedAtEpochMs, sequence + attempt, ::fileTimestamp) },
+        )
         createdThisProcess += candidate
         beingWritten += candidate
         return File(layout.recordings, candidate)
@@ -346,12 +487,38 @@ class StorageManager(
             attempt++
             target = File(layout.quarantine, "${file.nameWithoutExtension}.$attempt.${file.extension}")
         }
-        return if (file.renameTo(target)) target else null
+        if (!file.renameTo(target)) return null
+        // The age-out goes by modification time, and a rename keeps the clip's own. Restamp it so
+        // the two weeks run from the day the file was held back, not the day it was recorded --
+        // otherwise a clip found at start-up after a long gap would be deleted at the very next
+        // check, before anyone could look at it. Only the timestamp changes, never the bytes.
+        runCatching { target.setLastModified(wallClock()) }
+        return target
     }
 
     fun mapBytes(): Long = directorySize(layout.maps)
 
     fun freeBytes(): Long = statsFor(layout.root).second
+
+    /**
+     * The first of [nameFor]`(0)`, [nameFor]`(1)`, ... [nameFor]`(`[NAME_ATTEMPTS]`)` that is not
+     * taken; after those, [nameFor]`(0)` with `-1`, `-2`, ... before its extension, until one is
+     * free. A directory holds finitely many files, so the second loop always ends, and no caller
+     * is ever handed a name that is already on the disk.
+     */
+    private fun firstFreeName(isTaken: (String) -> Boolean, nameFor: (Int) -> String): String {
+        for (attempt in 0..NAME_ATTEMPTS) {
+            val candidate = nameFor(attempt)
+            if (!isTaken(candidate)) return candidate
+        }
+        val base = File(nameFor(0))
+        var suffix = 1
+        while (true) {
+            val candidate = "${base.nameWithoutExtension}-$suffix.${base.extension}"
+            if (!isTaken(candidate)) return candidate
+            suffix++
+        }
+    }
 
     private fun statsFor(root: File): Pair<Long, Long> = runCatching {
         val stats = StatFs(root.absolutePath)
@@ -370,6 +537,9 @@ class StorageManager(
         /** How many candidates a single cleanup pass considers. */
         const val CLEANUP_BATCH = 200
 
+        /** How many ordinary names [firstFreeName] tries before it falls back to a suffix. */
+        private const val NAME_ATTEMPTS = 100
+
         private val FILE_TIMESTAMP = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
 
         fun fileTimestamp(epochMs: Long): String = synchronized(FILE_TIMESTAMP) {
@@ -378,7 +548,20 @@ class StorageManager(
     }
 }
 
-data class CleanupOutcome(val filesDeleted: Int, val bytesFreed: Long)
+/**
+ * What a cleanup pass deleted. [filesDeleted] and [bytesFreed] are loop clips; the quarantine
+ * figures are counted apart because they are a different kind of loss, and only ever non-zero
+ * when the loop could not free enough on its own.
+ */
+data class CleanupOutcome(
+    val filesDeleted: Int,
+    val bytesFreed: Long,
+    val quarantineFilesDeleted: Int = 0,
+    val quarantineBytesFreed: Long = 0L,
+)
+
+/** What a quarantine deletion removed, and how many files would not delete. */
+data class QuarantineOutcome(val filesDeleted: Int, val bytesFreed: Long, val failed: Int)
 
 data class StorageVolumeOption(
     val id: String,

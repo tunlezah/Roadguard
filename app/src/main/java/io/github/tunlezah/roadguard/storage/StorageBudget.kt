@@ -117,9 +117,16 @@ object StorageBudget {
     /**
      * Chooses which candidate segments to delete to free [bytesToFree].
      *
-     * @param candidates unprotected, complete segments **oldest first**.
-     * @param keepNewest number of most recent candidates to keep no matter what, so a
-     *   pathological budget cannot delete the footage recorded seconds ago.
+     * "Oldest" means first recorded, which is the order the index inserted the rows in -- not the
+     * order of their start times. A start time is the wall clock at the moment the clip began,
+     * and a phone's wall clock can jump backwards (a network time correction, a manual change, a
+     * dead clock battery after a flat phone). Sorting by it would then put the clip recorded a
+     * minute ago at the front of the queue and delete it first. So this function never sorts: it
+     * keeps the order it is given, which the index query supplies by row id.
+     *
+     * @param candidates unprotected, complete segments **oldest first, in insertion order**.
+     * @param keepNewest number of most recent candidates (the last ones in that order) to keep no
+     *   matter what, so a pathological budget cannot delete the footage recorded seconds ago.
      * @return ids to delete, oldest first, and the total that would be freed.
      */
     fun planCleanup(
@@ -142,10 +149,114 @@ object StorageBudget {
         }
         return CleanupPlan(chosen, freed)
     }
+
+    // ── Quarantine ─────────────────────────────────────────────────────────────────────────
+    //
+    // Quarantine holds recordings that could not be verified after an interrupted session. It
+    // used to keep them for ever, which on a phone that is often killed slowly turned into
+    // gigabytes the loop could never reclaim. These rules give it a lifetime and a place in the
+    // queue when space runs out -- behind every unprotected loop clip, never ahead of one.
+
+    /**
+     * How long a file stays in quarantine before it is deleted.
+     *
+     * Two weeks is long enough for a driver to notice that a drive went wrong and look for it,
+     * and short enough that a phone killed every few days does not fill up with unplayable
+     * files. Reasoned, not instrumented.
+     */
+    const val QUARANTINE_MAX_AGE_MS: Long = 14L * 24 * 60 * 60 * 1000
+
+    /**
+     * How often the age-out runs.
+     *
+     * The check lists a directory, which is cheap but not free, and storage is evaluated once per
+     * segment; nothing about a two-week lifetime needs checking more than a few times a day.
+     */
+    const val QUARANTINE_CHECK_INTERVAL_MS: Long = 6L * 60 * 60 * 1000
+
+    /**
+     * True when the quarantine age-out should run now.
+     *
+     * Measured on a monotonic clock, so a wall clock that jumps cannot make it run on every
+     * segment or never again. A monotonic reading below the last one means the phone restarted
+     * in between, which is a reason to check, not to wait.
+     */
+    fun quarantineAgeOutDue(lastCheckElapsedMs: Long?, nowElapsedMs: Long): Boolean =
+        lastCheckElapsedMs == null ||
+            nowElapsedMs < lastCheckElapsedMs ||
+            nowElapsedMs - lastCheckElapsedMs >= QUARANTINE_CHECK_INTERVAL_MS
+
+    /**
+     * Quarantined files old enough to delete.
+     *
+     * A file whose modification time is unknown (the filesystem reports zero) is kept: an
+     * unknown age is not an old one. A time in the future -- the clock has since been set back --
+     * makes the file young, which errs towards keeping it.
+     */
+    fun expiredQuarantine(files: List<QuarantinedFile>, nowEpochMs: Long): List<QuarantinedFile> =
+        files.filter { it.modifiedEpochMs > 0L && nowEpochMs - it.modifiedEpochMs > QUARANTINE_MAX_AGE_MS }
+
+    /**
+     * Free space still missing after the loop has given up what it can, and that only deleting
+     * something outside the loop could supply.
+     *
+     * Recording is refused when the assessment is [StorageState.Critical]: the loop's ceiling is
+     * below [MIN_VIABLE_LOOP_BYTES], or free space is below the reserve. Deleting loop clips
+     * cannot change the ceiling at all (every byte they free moves from "loop" to "free", and the
+     * ceiling is the sum of the two), so a ceiling shortfall is the loop's to report and someone
+     * else's to fix. A reserve shortfall is the loop's to fix, and only what is left of it after
+     * [bytesFreedByClips] counts here.
+     *
+     * @param bytesFreedByClips what loop cleanup has freed, or is about to free, since
+     *   [assessment] was measured. Before cleanup has run, pass [StorageAssessment.bytesToFree]:
+     *   the loop is assumed to free what it planned, so nothing outside the loop is ever deleted
+     *   in its place. After cleanup, pass what it really freed.
+     * @return bytes to free from outside the loop, or 0.
+     */
+    fun quarantineShortfall(assessment: StorageAssessment, bytesFreedByClips: Long): Long {
+        // A volume that could not be measured reads as zero bytes, total and free. That is a
+        // failed measurement, not a full disk, and must never be a reason to delete anything.
+        if (assessment.volumeTotalBytes <= 0L) return 0L
+        // A budget below the viable minimum is refused whatever is freed; deleting would not help.
+        if (assessment.requestedBudgetBytes < MIN_VIABLE_LOOP_BYTES) return 0L
+        val ceiling = assessment.loopUsedBytes + assessment.freeBytes - assessment.reserveBytes
+        val forCeiling = MIN_VIABLE_LOOP_BYTES - ceiling
+        val forReserve = assessment.reserveBytes - (assessment.freeBytes + bytesFreedByClips.coerceAtLeast(0L))
+        return max(forCeiling, forReserve).coerceAtLeast(0L)
+    }
+
+    /**
+     * Chooses the quarantined files to delete to free [shortfallBytes], oldest first.
+     *
+     * All or nothing: when the whole quarantine could not cover the shortfall, recording is
+     * refused anyway, and deleting the files would have bought nothing at their cost. Oldest is by
+     * modification time (the files have no index rows, and their names are not ours to read
+     * meaning into); ties go by name so the choice is stable.
+     */
+    fun quarantineToSacrifice(files: List<QuarantinedFile>, shortfallBytes: Long): List<QuarantinedFile> {
+        if (shortfallBytes <= 0L || files.isEmpty()) return emptyList()
+        if (files.sumOf { it.sizeBytes } < shortfallBytes) return emptyList()
+        val chosen = mutableListOf<QuarantinedFile>()
+        var freed = 0L
+        for (file in files.sortedWith(compareBy<QuarantinedFile> { it.modifiedEpochMs }.thenBy { it.name })) {
+            if (freed >= shortfallBytes) break
+            chosen += file
+            freed += file.sizeBytes
+        }
+        return chosen
+    }
 }
 
-/** A loop segment that may be deleted. */
+/**
+ * A loop segment that may be deleted.
+ *
+ * [startedAtEpochMs] is carried for logging and display only; the cleanup order is the order the
+ * candidates are listed in (see [StorageBudget.planCleanup]).
+ */
 data class CleanupCandidate(val id: Long, val sizeBytes: Long, val startedAtEpochMs: Long)
+
+/** A file in the quarantine directory, as the age-out and pressure rules see it. */
+data class QuarantinedFile(val name: String, val sizeBytes: Long, val modifiedEpochMs: Long)
 
 data class CleanupPlan(val segmentIds: List<Long>, val bytesFreed: Long) {
     val isEmpty: Boolean get() = segmentIds.isEmpty()

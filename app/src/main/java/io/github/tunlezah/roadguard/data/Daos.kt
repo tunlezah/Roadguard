@@ -37,10 +37,15 @@ interface SegmentDao {
      *
      * Protected segments are excluded in SQL rather than filtered in Kotlin so there is no
      * code path in which a protected file can be handed to the deleter.
+     *
+     * "Oldest" is insertion order, by row id, not [SegmentEntity.startedAtEpochMs]. The start time
+     * is the wall clock when the clip began, and a clock that jumps backwards would otherwise make
+     * the clip just recorded look like the oldest one on the phone and send it to the deleter
+     * first. Row ids are AUTOINCREMENT and never reused, so they only ever count forwards.
      */
     @Query(
         "SELECT * FROM segments WHERE isProtected = 0 AND isComplete = 1 " +
-            "ORDER BY startedAtEpochMs ASC LIMIT :limit",
+            "ORDER BY id ASC LIMIT :limit",
     )
     suspend fun oldestUnprotected(limit: Int): List<SegmentEntity>
 

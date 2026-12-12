@@ -179,6 +179,26 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    /**
+     * Deletes every file in quarantine, at explicit user request.
+     *
+     * The screen has already asked for the unlock and the confirmation; this only does the work
+     * and reports it, including files that would not delete, so the count shown afterwards is
+     * never a surprise.
+     */
+    fun deleteQuarantinedFiles() = viewModelScope.launch {
+        measured.update { it.copy(isBusy = true, action = null) }
+        val outcome = withContext(Dispatchers.IO) { runCatching { storage.deleteAllQuarantined() }.getOrNull() }
+        measureAll(container.settings.value.loopBudgetBytes)
+        post(
+            if (outcome == null || outcome.failed > 0) {
+                StorageAction.QuarantineDeleteFailed
+            } else {
+                StorageAction.QuarantineEmptied(outcome.filesDeleted, outcome.bytesFreed)
+            },
+        )
+    }
+
     /** Called once the screen has shown the outcome of a command. */
     /** Starts or resumes the offline map download for the selected region. */
     fun installMap() {
@@ -326,6 +346,8 @@ sealed interface StorageAction {
     data class Deleted(val bytes: Long) : StorageAction
     data object DeleteFailed : StorageAction
     data object MeasurementFailed : StorageAction
+    data class QuarantineEmptied(val files: Int, val bytes: Long) : StorageAction
+    data object QuarantineDeleteFailed : StorageAction
 
     /** A one-off confirmation with nothing further to say about it. */
     data class Message(val text: String) : StorageAction

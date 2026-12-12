@@ -62,6 +62,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import io.github.tunlezah.roadguard.map.MapInstallState
 import io.github.tunlezah.roadguard.storage.StorageState
 import io.github.tunlezah.roadguard.storage.StorageVolumeOption
+import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
 import io.github.tunlezah.roadguard.ui.theme.LocalRoadguardStatusColors
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -112,6 +113,7 @@ fun StorageScreen(
         onPauseMapInstall = { viewModel.pauseMapInstall() },
         onRemoveMap = { viewModel.removeMap() },
         onActionShown = { viewModel.clearAction() },
+        onDeleteQuarantined = { viewModel.deleteQuarantinedFiles() },
     )
 }
 
@@ -131,6 +133,7 @@ private fun StorageContent(
     onPauseMapInstall: () -> Unit,
     onRemoveMap: () -> Unit,
     onActionShown: () -> Unit,
+    onDeleteQuarantined: () -> Unit,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val clipDateFormat = remember { SimpleDateFormat("EEE d MMM yyyy, HH:mm", Locale.getDefault()) }
@@ -242,7 +245,7 @@ private fun StorageContent(
                 )
             }
 
-            item { QuarantineSection(state) }
+            item { QuarantineSection(state, onDeleteQuarantined) }
         }
     }
 
@@ -799,8 +802,18 @@ private fun ProtectedClipRow(
 
 // ── Quarantine ─────────────────────────────────────────────────────────────────────────
 
+/**
+ * What quarantine holds, and the one way to empty it by hand.
+ *
+ * Deleting is gated twice: a confirmation, because it cannot be undone, and then the phone's own
+ * unlock, because this screen can be on show over the lock screen and destroying footage must not
+ * be something anyone holding the phone can do. The unlock is asked for after the confirmation so
+ * a cancelled dialog never brings up the PIN prompt for nothing.
+ */
 @Composable
-private fun QuarantineSection(state: StorageUiState) {
+private fun QuarantineSection(state: StorageUiState, onDeleteQuarantined: () -> Unit) {
+    val unlockGate = LocalUnlockGate.current
+    var confirming by remember { mutableStateOf(false) }
     StorageSection(title = "Quarantine") {
         Figure(
             label = "Files held back",
@@ -814,9 +827,35 @@ private fun QuarantineSection(state: StorageUiState) {
         Text(
             text = "These are recordings that could not be verified after a session was " +
                 "interrupted. Roadguard keeps them instead of deleting them, because an " +
-                "unverified clip may still be the one that matters.",
+                "unverified clip may still be the one that matters. Each is deleted " +
+                "automatically after two weeks, or sooner if the phone runs out of room once " +
+                "the loop has given up all it can. A protected clip is never deleted " +
+                "automatically.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (state.quarantineFileCount > 0) {
+            Button(
+                onClick = { confirming = true },
+                enabled = !state.isBusy,
+                modifier = Modifier.heightIn(min = MIN_TOUCH_TARGET),
+            ) {
+                Text("Delete unreadable files")
+            }
+        }
+    }
+    if (confirming) {
+        ConfirmDialog(
+            title = "Delete unreadable files?",
+            body = "All ${state.quarantineFileCount} file(s) in quarantine " +
+                "(${formatBytes(state.quarantineBytes)}) are removed from the device, including " +
+                "any that were protected. This cannot be undone.",
+            confirmLabel = "Delete",
+            onConfirm = {
+                confirming = false
+                unlockGate.runWhenUnlocked(onDeleteQuarantined)
+            },
+            onDismiss = { confirming = false },
         )
     }
 }
@@ -1022,5 +1061,10 @@ private fun messageFor(action: StorageAction): String = when (action) {
     is StorageAction.Deleted -> "Deleted ${formatBytes(action.bytes)}"
     is StorageAction.DeleteFailed -> "That file could not be deleted; it is still on the device"
     is StorageAction.MeasurementFailed -> "Storage could not be measured just now"
+    is StorageAction.QuarantineEmptied ->
+        "Deleted ${action.files} unreadable file(s), ${formatBytes(action.bytes)}"
+
+    is StorageAction.QuarantineDeleteFailed ->
+        "Some unreadable files could not be deleted; they are still on the device"
     is StorageAction.Message -> action.text
 }

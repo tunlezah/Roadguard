@@ -627,4 +627,128 @@ class StorageBudgetTest {
         // The two newest segments -- the footage from moments ago -- survive.
         assertThat(plan.segmentIds).containsNoneOf(10L, 11L)
     }
+
+    // ------------------------------------------------- insertion order, not the wall clock
+
+    @Test
+    fun `cleanup follows the order it is given even when the start times run backwards`() {
+        // The phone's clock was set back an hour between the second and third clip. Listed in the
+        // order they were recorded, the third and later clips have the earliest start times; a
+        // plan that sorted by start time would delete the newest footage first.
+        val pool = listOf(
+            CleanupCandidate(id = 1, sizeBytes = 100, startedAtEpochMs = 10_000_000L),
+            CleanupCandidate(id = 2, sizeBytes = 100, startedAtEpochMs = 10_180_000L),
+            CleanupCandidate(id = 3, sizeBytes = 100, startedAtEpochMs = 6_580_000L),
+            CleanupCandidate(id = 4, sizeBytes = 100, startedAtEpochMs = 6_760_000L),
+            CleanupCandidate(id = 5, sizeBytes = 100, startedAtEpochMs = 6_940_000L),
+        )
+
+        val plan = StorageBudget.planCleanup(pool, bytesToFree = 250)
+
+        assertThat(plan.segmentIds).containsExactly(1L, 2L, 3L).inOrder()
+
+        // And "keep the newest two" means the last two recorded, whatever their clock said.
+        val everything = StorageBudget.planCleanup(pool, bytesToFree = Long.MAX_VALUE)
+        assertThat(everything.segmentIds).containsExactly(1L, 2L, 3L).inOrder()
+    }
+
+    // ---------------------------------------------------------------- quarantine
+
+    private val day = 24L * 60 * 60 * 1000
+
+    @Test
+    fun `the quarantine age-out runs first time, then at most every six hours`() {
+        val hours = 60L * 60 * 1000
+        assertThat(StorageBudget.quarantineAgeOutDue(null, 5_000L)).isTrue()
+        assertThat(StorageBudget.quarantineAgeOutDue(1_000L, 1_000L + 6 * hours - 1)).isFalse()
+        assertThat(StorageBudget.quarantineAgeOutDue(1_000L, 1_000L + 6 * hours)).isTrue()
+        // A monotonic reading that went backwards means a reboot; check rather than wait.
+        assertThat(StorageBudget.quarantineAgeOutDue(10 * hours, 1_000L)).isTrue()
+    }
+
+    @Test
+    fun `only files held longer than fourteen days expire`() {
+        val now = 100 * day
+        val files = listOf(
+            QuarantinedFile("old", 10, now - 15 * day),
+            QuarantinedFile("edge", 10, now - 14 * day),
+            QuarantinedFile("young", 10, now - 1 * day),
+            QuarantinedFile("future", 10, now + 3 * day),
+            QuarantinedFile("unknown", 10, 0L),
+        )
+
+        val expired = StorageBudget.expiredQuarantine(files, now)
+
+        assertThat(expired.map { it.name }).containsExactly("old")
+    }
+
+    @Test
+    fun `no shortfall when the loop can make room on its own`() {
+        // Free space is under the reserve, but the loop holds plenty: trimming it fixes that, so
+        // quarantine is not asked for anything before the loop has run.
+        val assessment = evaluate(requested = 5 * GIB, loopUsed = 4 * GIB, free = 512 * MIB, total = 32 * GIB)
+        assertThat(assessment.state).isEqualTo(StorageState.Critical)
+        assertThat(assessment.needsCleanup).isTrue()
+
+        assertThat(StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = assessment.bytesToFree)).isEqualTo(0L)
+    }
+
+    @Test
+    fun `what the loop failed to free is the shortfall after cleanup`() {
+        val reserve = StorageBudget.reserveFor(32 * GIB)
+        val assessment = evaluate(requested = 5 * GIB, loopUsed = 1 * GIB, free = reserve - 100 * MIB, total = 32 * GIB)
+
+        assertThat(StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = 0L)).isEqualTo(100 * MIB)
+        assertThat(StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = 60 * MIB)).isEqualTo(40 * MIB)
+        assertThat(StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = 200 * MIB)).isEqualTo(0L)
+    }
+
+    @Test
+    fun `a ceiling below the viable loop is a shortfall no clip can cover`() {
+        val reserve = StorageBudget.reserveFor(32 * GIB)
+        // No loop at all, and 100 MiB above the reserve: the loop could never reach 256 MiB.
+        val assessment = evaluate(requested = 5 * GIB, loopUsed = 0L, free = reserve + 100 * MIB, total = 32 * GIB)
+        assertThat(assessment.canRecord).isFalse()
+
+        assertThat(StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = assessment.bytesToFree))
+            .isEqualTo(StorageBudget.MIN_VIABLE_LOOP_BYTES - 100 * MIB)
+    }
+
+    @Test
+    fun `a volume that could not be measured is never a shortfall`() {
+        val assessment = evaluate(requested = 5 * GIB, loopUsed = 0L, free = 0L, total = 0L)
+
+        assertThat(StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = 0L)).isEqualTo(0L)
+    }
+
+    @Test
+    fun `a healthy volume has no shortfall`() {
+        val assessment = evaluate(requested = 5 * GIB, loopUsed = 2 * GIB, free = 20 * GIB, total = 64 * GIB)
+
+        assertThat(StorageBudget.quarantineShortfall(assessment, bytesFreedByClips = 0L)).isEqualTo(0L)
+    }
+
+    @Test
+    fun `the pressure trim takes the oldest files first and stops once the shortfall is covered`() {
+        val files = listOf(
+            QuarantinedFile("c", 60, 3 * day),
+            QuarantinedFile("a", 60, 1 * day),
+            QuarantinedFile("d", 60, 4 * day),
+            QuarantinedFile("b", 60, 2 * day),
+        )
+
+        val chosen = StorageBudget.quarantineToSacrifice(files, shortfallBytes = 100)
+
+        assertThat(chosen.map { it.name }).containsExactly("a", "b").inOrder()
+    }
+
+    @Test
+    fun `the pressure trim deletes nothing when even all of quarantine would not be enough`() {
+        val files = listOf(QuarantinedFile("a", 60, 1 * day), QuarantinedFile("b", 60, 2 * day))
+
+        assertThat(StorageBudget.quarantineToSacrifice(files, shortfallBytes = 121)).isEmpty()
+        assertThat(StorageBudget.quarantineToSacrifice(files, shortfallBytes = 0)).isEmpty()
+        assertThat(StorageBudget.quarantineToSacrifice(files, shortfallBytes = 120).map { it.name })
+            .containsExactly("a", "b").inOrder()
+    }
 }
