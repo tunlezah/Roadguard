@@ -837,6 +837,7 @@ fun SettingsScreen(
             options = PowerConnectedAction.entries,
             currentValue = settings.onPowerConnected,
             labelFor = { it.label },
+            descriptionFor = ::powerConnectedDescription,
             onPick = { value ->
                 viewModel.update { it.copy(onPowerConnected = value) }
                 dialog = null
@@ -925,14 +926,32 @@ internal fun RecordingDetailRow(
     }
 }
 
-/** What each recording-detail position gives and gives up, in one line. */
+/**
+ * What each recording-detail position aims for and gives up, in one line.
+ *
+ * Worded as aims, not results: how readable a plate is depends on the phone, the light and the
+ * speed, and none of it has a recorded measurement behind it. That less driving fits at a higher
+ * bitrate is plain arithmetic, so that part is stated outright.
+ */
 internal fun recordingDetailTradeOff(setting: BitrateSetting): String = when (setting) {
     BitrateSetting.Economy ->
-        "Keeps the most driving. Plates close ahead stay readable; fine detail softens at speed."
+        "Aimed at keeping the most driving, with number plates close ahead still readable. " +
+            "Expect fine detail to soften at speed."
     BitrateSetting.Balanced ->
-        "Plates stay readable in moving traffic, and far more driving fits than at the highest detail."
+        "Aimed at keeping number plates readable in moving traffic while fitting far more driving " +
+            "than the highest detail."
     BitrateSetting.DeviceDefault ->
-        "The phone's own setting: the most detail, and the least driving kept before the oldest is deleted."
+        "The phone's own setting, aimed at the most detail. Keeps the least driving before the " +
+            "oldest is deleted."
+}
+
+/**
+ * What a "When power is connected" choice does, where the label alone does not say: "Ask me" posts
+ * a notification rather than starting anything by itself.
+ */
+internal fun powerConnectedDescription(action: PowerConnectedAction): String? = when (action) {
+    PowerConnectedAction.Prompt -> "Shows a notification you tap to start recording."
+    PowerConnectedAction.StartRecording, PowerConnectedAction.DoNothing -> null
 }
 
 /**
@@ -952,7 +971,7 @@ internal fun ScreenSaverRow(
         SettingsChoiceRow(
             title = "While recording, dim the screen",
             subtitle = "Only while recording, after 30 seconds without a touch. A touch brings the " +
-                "screen back. The recording is not affected.",
+                "screen back. Recording carries on underneath.",
             iconRes = R.drawable.ic_nights_stay,
             currentLabel = current.label,
             onClick = { open = true },
@@ -975,13 +994,18 @@ internal fun ScreenSaverRow(
     }
 }
 
-/** What each screen-saver position does, in one line. */
+/**
+ * What each screen-saver position does, in one line. What it does is stated plainly; what it is
+ * for -- less battery and heat -- is stated as an aim, because no saving has been measured.
+ */
 internal fun screenSaverTradeOff(setting: ScreenSaverSetting): String = when (setting) {
     ScreenSaverSetting.Off -> "The screen stays as bright as the phone is set."
-    ScreenSaverSetting.Dim -> "Turns the brightness right down. Everything is still shown and still works."
+    ScreenSaverSetting.Dim ->
+        "Turns the brightness right down to save battery and heat. Everything is still shown and " +
+            "still works."
     ScreenSaverSetting.Black ->
-        "Shows only a small recording line, and stops drawing the camera view and the map. " +
-            "The tap that wakes it presses nothing else."
+        "Shows only a small recording line and stops drawing the camera view and the map, aiming " +
+            "to save the most battery and heat. The tap that wakes it presses nothing else."
 }
 
 /** Which choice dialog is open. */

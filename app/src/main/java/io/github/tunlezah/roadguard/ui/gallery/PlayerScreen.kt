@@ -69,6 +69,7 @@ import androidx.media3.ui.compose.state.rememberPlayPauseButtonState
 import io.github.tunlezah.roadguard.R
 import io.github.tunlezah.roadguard.storage.Mp4Inspector
 import io.github.tunlezah.roadguard.storage.Mp4Verdict
+import io.github.tunlezah.roadguard.storage.StorageReconciler
 import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
 import io.github.tunlezah.roadguard.ui.theme.LocalRoadguardStatusColors
 import kotlinx.coroutines.Dispatchers
@@ -530,6 +531,24 @@ private fun Context.isChangingConfigurations(): Boolean {
     return false
 }
 
+/**
+ * What the player says about a clip that start-up salvage rebuilt, or null for any other clip.
+ *
+ * Salvage marks a rebuilt clip only by its profile label ending in
+ * [StorageReconciler.RECOVERED_SUFFIX]; shown raw, "(recovered)" tells the driver nothing about
+ * what happened or what to trust, so it is said in plain words instead.
+ */
+internal fun recoveredClipNote(profileLabel: String): String? =
+    if (profileLabel.endsWith(StorageReconciler.RECOVERED_SUFFIX)) RECOVERED_CLIP_NOTE else null
+
+/** The profile label without salvage's " (recovered)" mark, which [recoveredClipNote] explains instead. */
+internal fun profileWithoutRecoveredMark(profileLabel: String): String =
+    profileLabel.removeSuffix(StorageReconciler.RECOVERED_SUFFIX)
+
+internal const val RECOVERED_CLIP_NOTE =
+    "Recovered: this clip was cut off before it was finished, and Roadguard rebuilt it. " +
+        "Its timing is approximate."
+
 @Composable
 private fun SegmentDetails(item: GalleryItem, modifier: Modifier = Modifier) {
     val status = LocalRoadguardStatusColors.current
@@ -550,10 +569,17 @@ private fun SegmentDetails(item: GalleryItem, modifier: Modifier = Modifier) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            text = "${segment.sizeBytes / (1024 * 1024)} MB  ·  profile ${segment.profileLabel}",
+            text = "${segment.sizeBytes / (1024 * 1024)} MB  ·  profile ${profileWithoutRecoveredMark(segment.profileLabel)}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        recoveredClipNote(segment.profileLabel)?.let { note ->
+            Text(
+                text = note,
+                style = MaterialTheme.typography.labelMedium,
+                color = status.warning,
+            )
+        }
         if (item.isProtected) {
             Text(
                 text = "Protected" + (segment.protectionReason?.let { " ($it)" } ?: "") +
