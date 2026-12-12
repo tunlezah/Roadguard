@@ -81,8 +81,8 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
   you choose, or on a charger too weak to keep up (charging, but with the level falling and at or
   below the threshold): the screen may sleep, the map stops animating, recording drops to 720p30
   without stabilisation, and clips are kept to one minute so that little is lost if the phone
-  dies. Never while the battery is holding or gaining charge; and the clip being recorded is
-  closed cleanly, never cut.
+  dies. Battery Saver aside, never while a charger is holding the level or raising it; and the
+  clip being recorded is closed cleanly, never cut.
 - **Starts by itself.** With *Start recording automatically* on (the default), recording begins
   when you open Roadguard and each time you come back to it from another app, not only the first
   time after a restart. Connecting vehicle power starts it too — or, if you chose *Ask me*, posts a
@@ -167,9 +167,10 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
 - **A clip that lost its ending is rebuilt.** A clip cut off by a kill, a crash or a flat battery
   has no index and will not play. At the next start it is moved to quarantine, as before; then,
   once the index is repaired and recording is free to begin, Roadguard tries to rebuild a playable
-  copy from the video that did reach the disk. The copy takes the clip's place in the list, marked
-  "(recovered)", with its trip and its protection; the original stays untouched in quarantine.
-  Timing in a rebuilt clip is approximate. Roadguard refuses whenever it is not sure — a clip
+  copy from the video that did reach the disk. Until that is done the clip is listed as missing.
+  The copy then takes the clip's place in the list, with its trip and its protection, and the
+  player says that it was recovered; the original stays untouched in quarantine. Timing in a
+  rebuilt clip is approximate. Roadguard refuses whenever it is not sure — a clip
   recorded with sound, one it cannot find a decoder configuration for, one under a second long,
   or when there is not room for the copy plus 1 GiB — and that clip simply stays in quarantine.
 - **Quarantine does not grow for ever.** An unreadable file is kept for 14 days, and is given up
@@ -206,10 +207,12 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
 - Roadguard shows over the lock screen, because a dashcam has to be usable without unlocking the
   phone at every set of lights. **With the phone locked you can start and stop recording, protect
   a clip, and watch recordings.**
-- **Everything else asks for the phone's own unlock first**: deleting anything, removing
-  protection, sharing a clip or a track, switching the microphone, starting the map download, and
-  every settings, storage, diagnostics and reminder-place screen. If the phone locks while one of
-  those screens is open, Roadguard goes back to the driving screen.
+- **Anything that deletes, shares or changes a setting asks for the phone's own unlock first**:
+  deleting anything, removing protection, sharing a clip or a track, switching the microphone,
+  retrying the map download, and every settings, storage, diagnostics and reminder-place screen.
+  If the phone locks while one of those screens is open, Roadguard goes back to the driving
+  screen. What only changes what is on the screen — showing or hiding the map, the preview zoom,
+  re-centring the map, silencing a reminder chime, the About page — stays open.
 - A notification never shows the name of a reminder place, and the driving screen hides it while
   the phone is locked.
 - This is a deliberate trade, and it has a cost: anyone holding the locked phone can watch what it
