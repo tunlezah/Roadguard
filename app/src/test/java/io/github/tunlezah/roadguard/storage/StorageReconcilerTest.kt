@@ -10,6 +10,7 @@ import io.github.tunlezah.roadguard.data.EventEntity
 import io.github.tunlezah.roadguard.data.EventKind
 import io.github.tunlezah.roadguard.data.EventState
 import io.github.tunlezah.roadguard.data.RoadguardDatabase
+import io.github.tunlezah.roadguard.data.SegmentDao
 import io.github.tunlezah.roadguard.data.SegmentEntity
 import io.github.tunlezah.roadguard.data.TripEntity
 import io.github.tunlezah.roadguard.data.TripState
@@ -463,6 +464,73 @@ class StorageReconcilerTest {
     }
 
     @Test
+    fun `a clip protected while it is being salvaged stays protected and is marked recovered`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        recording("RG_0.mp4").writeBytes(fixture())
+        val id = insert(salvageRow("RG_1.mp4", complete = false, startedAt = 5_000L))
+        writeFixtureCut("RG_1.mp4")
+        platformWillRead("RG_1.mp4")
+        // Protected between the phases, and again -- for a different reason -- in the last moment
+        // before the salvaged row is written, after phase two has read the row for its label.
+        val live = database.segments()
+        val dao = object : SegmentDao by live {
+            override suspend fun markSalvaged(id: Long, durationMs: Long, sizeBytes: Long, profileLabel: String): Int {
+                live.protect(listOf(id), reason = "manual", eventId = null)
+                return live.markSalvaged(id, durationMs, sizeBytes, profileLabel)
+            }
+        }
+        val raced = reconcilerOver(dao)
+
+        val phaseOne = raced.reconcile()
+        assertWithMessage(phaseOne.toString()).that(phaseOne.salvagePending).isEqualTo(1)
+        live.protect(listOf(id), reason = "impact", eventId = null)
+        val final = raced.salvagePending()!!
+
+        assertWithMessage(final.toString()).that(final.salvaged).isEqualTo(1)
+        val row = live.byId(id)!!
+        assertThat(row.isProtected).isTrue()
+        assertThat(row.protectionReason).isEqualTo("manual")
+        assertThat(row.isComplete).isTrue()
+        assertThat(row.profileLabel).isEqualTo("test (recovered)")
+        assertThat(row.durationMs).isEqualTo(59 * 1_000L / 15)
+        assertThat(row.sizeBytes).isEqualTo(recording("RG_1.mp4").length())
+    }
+
+    @Test
+    fun `a clip deleted while it is being salvaged leaves no copy and no row`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        recording("RG_0.mp4").writeBytes(fixture())
+        val id = insert(salvageRow("RG_1.mp4", complete = false, startedAt = 5_000L))
+        val cut = writeFixtureCut("RG_1.mp4")
+        platformWillRead("RG_1.mp4")
+        // The user deletes the clip after phase two has read its row and before the row is
+        // written: the last moment the copy can be in flight.
+        val live = database.segments()
+        val dao = object : SegmentDao by live {
+            override suspend fun markSalvaged(id: Long, durationMs: Long, sizeBytes: Long, profileLabel: String): Int {
+                live.deleteById(id)
+                return live.markSalvaged(id, durationMs, sizeBytes, profileLabel)
+            }
+        }
+        val raced = reconcilerOver(dao)
+
+        raced.reconcile()
+        val final = raced.salvagePending()!!
+
+        assertWithMessage(final.toString()).that(final.salvaged).isEqualTo(0)
+        assertThat(final.notes.single()).contains("removed from the index while it was copied")
+        assertThat(live.byId(id)).isNull()
+        assertThat(recording("RG_1.mp4").exists()).isFalse()
+        assertThat(Mp4Salvage.workFileFor(recording("RG_1.mp4")).exists()).isFalse()
+        assertThat(quarantined("RG_1.mp4").readBytes()).isEqualTo(cut)
+
+        // And the next start does not bring it back.
+        reconcileAndSalvage()
+        assertThat(live.byFileName("RG_1.mp4")).isNull()
+        assertThat(recording("RG_1.mp4").exists()).isFalse()
+    }
+
+    @Test
     fun `no more than the bound are salvaged in one start, oldest first, and the rest stay quarantined`() = runTest {
         insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
         recording("RG_0.mp4").writeBytes(fixture())
@@ -668,6 +736,18 @@ class StorageReconcilerTest {
     }
 
     private suspend fun insert(segment: SegmentEntity): Long = database.segments().insert(segment)
+
+    /**
+     * A reconciler like the one under test, reading and writing clips through [dao]: a stand-in
+     * that acts for the user or the recorder at a chosen moment of the salvage.
+     */
+    private fun reconcilerOver(dao: SegmentDao): StorageReconciler {
+        val places = object : PlaceLookup {
+            override val isAvailable: Boolean = false
+            override suspend fun resolve(latitude: Double, longitude: Double): PlaceNames? = null
+        }
+        return StorageReconciler(storage, dao, database.events(), TripRepository(database.trips(), dao, storage, places))
+    }
 
     private suspend fun interruptedEvent(detectedAt: Long): Long = database.events().insert(
         EventEntity(

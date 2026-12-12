@@ -41,8 +41,16 @@ class TripRepository(
 
     /**
      * Starts a trip for a recording beginning at [startedAtEpochMs], or continues the latest one.
+     *
+     * Holds the storage manager's trip lock from the read to the moment the trip is marked active:
+     * until then the trip has no clip and is not active, so a prune running beside it would take
+     * it for an empty trip and delete it.
      */
     suspend fun openOrContinue(startedAtEpochMs: Long, location: LocationState): TripEntity = withContext(Dispatchers.IO) {
+        storage.withTripLock { open(startedAtEpochMs, location) }
+    }
+
+    private suspend fun open(startedAtEpochMs: Long, location: LocationState): TripEntity {
         val latest = trips.latest()
         val trip = if (latest != null &&
             latest.startedAtEpochMs <= startedAtEpochMs &&
@@ -61,7 +69,7 @@ class TripRepository(
         }
         storage.activeTripId = trip.id
         Log.i(TAG, if (trip === latest) "continuing trip ${trip.id}" else "opened trip ${trip.id}")
-        trip
+        return trip
     }
 
     suspend fun setTrackFile(tripId: Long, fileName: String?) = withContext(Dispatchers.IO) {

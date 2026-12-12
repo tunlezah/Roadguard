@@ -1,8 +1,12 @@
 package io.github.tunlezah.roadguard.ui
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
@@ -88,14 +92,42 @@ class MainActivity : ComponentActivity() {
     private val unlockGate by lazy { KeyguardUnlockGate(this) }
 
     /**
-     * Set once auto-start has been evaluated for this visit to the app, and cleared in [onStop]
-     * only when the driver actually left it -- another app or the home screen covered Roadguard,
-     * with the screen still on ([AutoStartPolicy.rearmsWhenStopped]). A screen that sleeps and
-     * wakes with Roadguard still on top, over the lock screen, is a stop and a resume but not a
-     * return, and does not re-trigger a start. Nor does a rotation: the manifest declares
-     * configChanges for it. A new activity instance starts unset, so a cold open always counts.
+     * Set once auto-start has been evaluated for this visit to the app, and cleared by each of the
+     * returns [AutoStartPolicy] lists. A new activity instance starts unset, so a cold open always
+     * counts. [onStop] clears it when the driver left with the screen still on -- another app or
+     * the home screen covered Roadguard ([AutoStartPolicy.rearmsWhenStopped]). [unlockReceiver]
+     * clears it when the phone is unlocked. And [onResume] clears it when the screen wakes with
+     * Roadguard still on top and the wake counts ([AutoStartPolicy.wakeCountsAsReturn]): no lock
+     * screen showing, or external power that was already there. The screen merely lighting up
+     * over a locked lock screen on battery does not clear it, and nor does a rotation: the
+     * manifest declares configChanges for it.
      */
     private var autoStartConsidered = false
+
+    /**
+     * The last [onStop] was made with the screen no longer interactive: the screen went to sleep
+     * with Roadguard on top. Read and cleared at the next [onResume], where the wake is weighed by
+     * [AutoStartPolicy.wakeCountsAsReturn].
+     */
+    private var stoppedWithScreenOff = false
+
+    /**
+     * Hears the phone being unlocked, for the activity's whole life. Unlocking is the driver
+     * deliberately coming back, so it is a return: it clears [autoStartConsidered] and, if the
+     * activity is already resumed, considers auto-start now through the same
+     * [maybeAutoStartRecording] every other return uses, with the same settings, Stop latch and
+     * camera checks. If the activity is not resumed yet, the next [onResume] considers it. The
+     * broadcast carries no resume token and is never taken for a resume request; and it cannot
+     * start a second recording, because the first consideration sets [autoStartConsidered] again
+     * and the recorder ignores a start while a session is running.
+     */
+    private val unlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_USER_PRESENT) return
+            autoStartConsidered = false
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) maybeAutoStartRecording()
+        }
+    }
 
     /**
      * Sees power connections for this activity's whole life, including while it is in the
@@ -139,6 +171,13 @@ class MainActivity : ComponentActivity() {
 
         observePowerForAutoStart()
         observeScreenSaver()
+        // Not exported: the unlock broadcast comes from the system, which still delivers it.
+        ContextCompat.registerReceiver(
+            this,
+            unlockReceiver,
+            IntentFilter(Intent.ACTION_USER_PRESENT),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
 
         setContent {
             val settings by container.settings.collectAsState()
@@ -213,6 +252,11 @@ class MainActivity : ComponentActivity() {
         } else {
             container.locationEngine.release(LocationEngine.Client.Ui)
         }
+        // A screen that slept with Roadguard on top and has now woken may be a return. Weighed
+        // before either start below: it needs to know whether power was newly connected while the
+        // screen was off, and maybeStartOnPowerConnectedWhileAway consumes that; and it must clear
+        // autoStartConsidered before maybeAutoStartRecording reads it.
+        rearmIfWakeCountsAsReturn()
         // Auto-start last, once the app is visible: a camera foreground service may only be
         // promoted from a visible Activity, and onResume is exactly that moment.
         maybeAutoStartRecording()
@@ -239,14 +283,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // The next return to the app is a new chance to auto-start -- but only if the driver left
-        // it. A screen going to sleep with Roadguard on top is no longer interactive by now, and
-        // re-arming then would start a new recording on every screen wake. An unknown answer keeps
-        // the earlier behaviour of re-arming. See [AutoStartPolicy.rearmsWhenStopped].
+        // The next return to the app is a new chance to auto-start. If the driver left it, with
+        // the screen still on, that return is coming and the flag is cleared now. A screen going to
+        // sleep with Roadguard on top is no longer interactive by now; re-arming then would start a
+        // new recording on every screen wake, so the wake is weighed when it happens instead
+        // (rearmIfWakeCountsAsReturn), and an unlock re-arms through unlockReceiver. An unknown
+        // answer keeps the earlier behaviour of re-arming. See [AutoStartPolicy.rearmsWhenStopped].
         val interactive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        stoppedWithScreenOff = !interactive
         if (AutoStartPolicy.rearmsWhenStopped(screenInteractive = interactive)) {
             autoStartConsidered = false
         }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(unlockReceiver) }
+        super.onDestroy()
     }
 
     /**
@@ -467,12 +519,17 @@ class MainActivity : ComponentActivity() {
      * request if a recording is already running or being torn down.
      *
      * A return counts when this activity instance is new (a cold open, or one recreated after the
-     * process died), or when it was last stopped with the screen still on: the driver went to
-     * another app or the home screen and has come back. Waking the screen with Roadguard still on
-     * top does not count, so a stop made by the power policy or the end of the parked watch is not
-     * undone by the next notification that lights the screen ([AutoStartPolicy.rearmsWhenStopped]).
-     * Power connected while the screen was off is a separate trigger, handled by
-     * [maybeStartOnPowerConnectedWhileAway], and a resume-notification tap always counts.
+     * process died); when it was last stopped with the screen still on, so the driver went to
+     * another app or the home screen and has come back ([AutoStartPolicy.rearmsWhenStopped]); when
+     * the phone is unlocked while the activity exists ([unlockReceiver]); and when the screen wakes
+     * with Roadguard still on top and either no lock screen is showing or the phone is on external
+     * power that was not newly connected while the screen was off
+     * ([AutoStartPolicy.wakeCountsAsReturn]). The screen merely lighting up over a locked lock
+     * screen on battery does not count, so a stop made by the power policy or the end of the
+     * parked watch is not undone by the next notification that lights the screen. Power connected
+     * while the screen was off is a separate trigger, handled by
+     * [maybeStartOnPowerConnectedWhileAway] under its own setting, and a resume-notification tap
+     * always counts.
      */
     private fun maybeAutoStartRecording() {
         // A tap on Roadguard's own "resume recording" notification is an explicit request to
@@ -509,6 +566,30 @@ class MainActivity : ComponentActivity() {
             // not start once the app has slipped into the background while we were reading.
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
             startRecordingService()
+        }
+    }
+
+    /**
+     * After a stop made with the screen off, decides whether this wake is a return to the app and,
+     * if so, clears [autoStartConsidered] so [maybeAutoStartRecording] considers auto-start.
+     *
+     * A keyguard state that cannot be read is taken as showing, and a plug state not yet known as
+     * no evidence of power: both are the direction that does not start recording. Must run before
+     * [maybeStartOnPowerConnectedWhileAway], which consumes [powerConnectedWhileAway].
+     */
+    private fun rearmIfWakeCountsAsReturn() {
+        if (!stoppedWithScreenOff) return
+        stoppedWithScreenOff = false
+        val keyguardShowing = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked ?: true
+        val power = container.powerMonitor.state.value
+        val onExternalPower = if (power.plugType == PlugType.Unknown) null else power.isOnExternalPower
+        if (AutoStartPolicy.wakeCountsAsReturn(
+                keyguardShowing = keyguardShowing,
+                onExternalPower = onExternalPower,
+                powerConnectedWhileAway = powerConnectedWhileAway,
+            )
+        ) {
+            autoStartConsidered = false
         }
     }
 

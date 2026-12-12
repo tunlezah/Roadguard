@@ -81,8 +81,10 @@ only when the user has turned weather on.
   (`COORDINATE_PRECISION = 2`, about 1.1 km at Australian latitudes). A 1.1 km cell cannot
   identify a street, let alone an address, and is far finer than any weather model's own grid,
   so nothing is lost meteorologically;
-* the request carries no identifier, no session, no track and no history — one rounded point
-  and a list of field names;
+* the request carries no identifier, no session, no track and no history — one rounded point,
+  a list of field names, the units and time-zone parameters (`wind_speed_unit=kmh`,
+  `timezone=auto`), and a fixed `User-Agent` naming the app and its source repository, the same
+  on every install (`docs/privacy.md` §1.2);
 * WMO code 4677 is translated to text locally, so no locale or language hint is sent either;
 * failures are silent and non-fatal. Weather is decoration; recording never waits for it, and
   a failed request never surfaces as an error that could distract a driver.
@@ -106,6 +108,6 @@ map download. Neither ever carries video, audio, GPS tracks, telemetry or diagno
   nearby weather station. It is contextual information for a recording, not a forecast to
   drive on.
 * No accuracy testing against Australian observations was performed. None is claimed.
-* Nothing here was tested on a phone. The endpoint construction, rounding and code table are
-  covered by reasoning and by reading Open-Meteo's published contract; the request itself has
-  not been made from an Android device in this work.
+* No test of the weather request on a phone has been recorded. The endpoint construction,
+  rounding and code table are covered by reasoning and by reading Open-Meteo's published
+  contract.

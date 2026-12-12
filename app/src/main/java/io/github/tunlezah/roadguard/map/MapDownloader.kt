@@ -25,9 +25,13 @@ import java.util.concurrent.TimeUnit
  *    concatenating a second copy of the file onto the first, which is the classic bug here. The
  *    response that began the part leaves its strong validator ([strongValidatorOf]) in a small
  *    file beside it, sent back as `If-Range`, so a file republished in between arrives whole
- *    rather than spliced onto the old one's start. A 416 means there is nothing past the part:
- *    a part that is not short is then the finished download (the app stopped before installing
- *    it), and a short one is discarded and fetched again once.
+ *    rather than spliced onto the old one's start. A 416 means there is nothing past the part.
+ *    The part is then the finished download (the app stopped before installing it) only if it is
+ *    exactly as long as the server's file, which the 416's `Content-Range` header states
+ *    ([totalLengthOf416]): with no validator saved, a part can be the head of an earlier, larger version of
+ *    the archive, and the installer's checks read the front of the file, where a missing tail
+ *    does not show. A 416 that states no length is believed only when the part is not short of
+ *    a published size. Any other part is discarded and fetched again once.
  *  * **Progress** is reported by callback, throttled to whole percent, so a 700 MB download does
  *    not push thousands of state updates through Compose.
  *  * **Integrity** is a published SHA-256 when the source publishes one. Most OpenStreetMap
@@ -85,11 +89,11 @@ class MapDownloader(
 
             val finished = transfer(url, partial, validator, existing, expectedSize, onProgress)
                 ?: run {
-                    // The server refused the Range outright (416) and the part is too short to be
-                    // the archive: it was begun against a different file, or is damaged. No Range
-                    // request can fix that, so start again from zero -- once. A second refusal, or
-                    // any other failure, is reported like any other.
-                    Log.i(TAG, "server refused to resume a short partial download; restarting once")
+                    // The server refused the Range outright (416) and the part is not the whole
+                    // archive, or nothing shows that it is: it was begun against a different file,
+                    // or is damaged. No Range request can fix that, so start again from zero --
+                    // once. A second refusal, or any other failure, is reported like any other.
+                    Log.i(TAG, "server refused to resume a partial download that is not the finished file; restarting once")
                     deletePart(partial, validator)
                     transfer(url, partial, validator, 0L, expectedSize, onProgress)
                         ?: throw MapHttpException(HTTP_RANGE_NOT_SATISFIABLE, url)
@@ -112,10 +116,14 @@ class MapDownloader(
      * One request: resumes [partial] from [existing] bytes (or fetches the whole file from zero)
      * and returns it once the stream has ended with an archive that is not short.
      *
-     * @return null only when a Range request was refused with 416 and the part is short of the
-     *   published size, which the caller answers by starting again once. A 416 against a part that
-     *   is not short means the part already holds the whole file -- typically the app was stopped
-     *   between the download finishing and the install -- so the part is returned as it is.
+     * @return null only when a Range request was refused with 416 and the part cannot be shown to
+     *   be the whole file, which the caller answers by starting again once. A 416 normally states
+     *   the file's length ([totalLengthOf416]); the part is then returned as it is -- typically the
+     *   app was stopped between the download finishing and the install -- only if it is exactly
+     *   that long. Longer or shorter, it is the start of some other version. A 416 that states no
+     *   length is believed only when the part is not short of the published size; with no
+     *   published size either, nothing says the part is whole, and losing a finished download
+     *   costs one download where installing a truncated one costs a map with holes.
      */
     private suspend fun transfer(
         url: String,
@@ -144,7 +152,13 @@ class MapDownloader(
 
         client.newCall(request).execute().use { response ->
             if (existing > 0 && response.code == HTTP_RANGE_NOT_SATISFIABLE) {
-                if (MapInstaller.isShortOfPublished(existing, expectedSize)) return null
+                val serverLength = totalLengthOf416(response.header("Content-Range"))
+                val whole = when {
+                    serverLength != null -> existing == serverLength
+                    expectedSize != null -> !MapInstaller.isShortOfPublished(existing, expectedSize)
+                    else -> false
+                }
+                if (!whole) return null
                 Log.i(TAG, "server has nothing past byte $existing; treating the partial download as finished")
                 return partial
             }
@@ -252,8 +266,13 @@ class MapDownloader(
         validator.delete()
     }
 
+    /**
+     * The saved validator, if it is one the client can send. A file written by a damaged or a
+     * future build could hold anything, and one that cannot be sent would fail every resume.
+     */
     private fun readValidator(file: File): String? =
-        runCatching { file.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
+        runCatching { file.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
+            ?.takeIf { it.isNotEmpty() && isSendableValidator(it) }
 
     private fun saveValidator(file: File, value: String?) {
         if (value == null) {
@@ -304,11 +323,37 @@ class MapDownloader(
          * The validator to resume against: a strong `ETag`, else `Last-Modified`, else null.
          *
          * A weak ETag (`W/"..."`) promises only that two versions mean the same, not that their
-         * bytes match, and If-Range must not be used with one, so it is skipped for the date.
+         * bytes match, and If-Range must not be used with one, so it is skipped for the date. So
+         * is a value the HTTP client cannot send back ([isSendableValidator]).
          */
         fun strongValidatorOf(etag: String?, lastModified: String?): String? {
-            val strongEtag = etag?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("W/") }
-            return strongEtag ?: lastModified?.trim()?.takeIf { it.isNotEmpty() }
+            val strongEtag = etag?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("W/") && isSendableValidator(it) }
+            return strongEtag ?: lastModified?.trim()?.takeIf { it.isNotEmpty() && isSendableValidator(it) }
+        }
+
+        /** The longest validator kept. Real ETags and dates are a few dozen characters. */
+        const val MAX_VALIDATOR_CHARS = 512
+
+        /**
+         * True when [value] can go out as an `If-Range` header: printable ASCII only, and not
+         * absurdly long. The HTTP client refuses to build a request with any other character in a
+         * header, so a server that sent one would otherwise make every later resume fail before
+         * a request was made, until the map was removed. Such a validator is treated as absent.
+         */
+        fun isSendableValidator(value: String): Boolean =
+            value.length <= MAX_VALIDATOR_CHARS && value.all { it.code in 0x20..0x7E }
+
+        private val UNSATISFIED_RANGE = Regex("bytes \\*/([0-9]+)", RegexOption.IGNORE_CASE)
+
+        /**
+         * The length of the server's file as a 416 states it in `Content-Range`: the word `bytes`
+         * (any case), a space, an asterisk, a slash and the length in digits, with nothing else
+         * but surrounding whitespace. Null for an absent header, any other form, or a length too
+         * large for a [Long].
+         */
+        fun totalLengthOf416(contentRange: String?): Long? {
+            val match = contentRange?.trim()?.let { UNSATISFIED_RANGE.matchEntire(it) } ?: return null
+            return match.groupValues[1].toLongOrNull()
         }
 
         /** The smallest margin the ceiling allows above a published size: 64 MiB. */

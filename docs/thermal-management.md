@@ -43,9 +43,9 @@ operating points:
 | Roadguard level | Entered when | Meaning |
 | --- | --- | --- |
 | `Normal` | headroom < 0.80, status ≤ `LIGHT` | Nothing to do |
-| `Elevated` | headroom ≥ 0.80, or status `MODERATE` | Warm. Shed optional work — **do not touch recording quality** |
-| `High` | headroom ≥ 0.92, or status `SEVERE` | Hot. Reduce recording cost and stop rendering the map |
-| `Critical` | headroom ≥ 0.99, or status ≥ `CRITICAL` | Throttling. Preserve a valid recording above all else |
+| `Elevated` | headroom ≥ 0.80, or status `MODERATE` | Warm. Shed optional work and dim the screen — **do not touch recording quality** |
+| `High` | headroom ≥ 0.92, or status `SEVERE` | Hot. Reduce what each frame costs, **keep the resolution**, stop rendering the map |
+| `Critical` | headroom ≥ 0.99, or status ≥ `CRITICAL` | Throttling. Preserve a valid recording above all else, in short clips |
 
 Battery-temperature fallback thresholds, used only when nothing better exists: 41 °C, 44 °C,
 47 °C.
@@ -62,17 +62,18 @@ with the user's settings and the device profile, and only ever reduces.
 
 | Mitigation | Normal | Elevated | High | Critical |
 | --- | --- | --- | --- | --- |
-| Preview frame-rate cap | — | 24 fps | 15 fps | 10 fps |
+| Screen dimmed after 30 s untouched, whatever the setting | no | **yes** | yes | yes |
 | Map rendering | Full | Reduced | **Frozen** | **Off** |
-| Burned-in video overlays | on | on | on | **off** |
+| Burned-in video overlays | on | on | **off** | off |
 | Second camera | allowed | off | off | off |
 | Video stabilisation | allowed | off | off | off |
 | Night assist | allowed | allowed | off | off |
 | Location interval | 1 s | 2 s | 2 s | 5 s |
 | Weather refresh | 15 min | 30 min | 60 min | 120 min |
-| **Resolution step-down** | 0 | **0** | 1 | 2 |
-| **Frame-rate cap (recording)** | — | **—** | 30 fps | 24 fps |
+| **Resolution step-down** | 0 | **0** | **0** | 2 |
+| **Frame-rate cap (recording)** | — | **—** | 24 fps | 24 fps |
 | **Bitrate scale** | 1.00 | **1.00** | 0.85 | 0.70 |
+| **Longest clip** | setting | setting | setting | **60 s** |
 | Reduced UI animation | no | yes | yes | yes |
 | User warned | no | no | **yes** | **yes** |
 | **Recording continues** | yes | yes | yes | **yes** |
@@ -86,15 +87,28 @@ applies it.)
 
 Read the `Elevated` column carefully: it is entirely free of recording changes. That is the
 design. The display, the map, the preview, stabilisation and the second camera all cost real
-power and contribute nothing to the evidence, so they are spent first. Recording quality is the
-*last* thing Roadguard gives up, and recording itself is never given up at all.
+power and contribute nothing to the evidence, so they are spent first; the screen goes first of
+all, because it costs real power and records nothing. Resolution is what makes a number plate
+readable, so it is the *last* thing Roadguard gives up: at `High` the phone keeps every pixel and
+pays with frame rate, bitrate and the burned-in overlay instead (the overlay adds a GPU pass to
+every frame, and losing it costs a timestamp drawn on the picture, not detail in the picture).
+Only `Critical` lowers the resolution. Recording itself is never given up at all.
 
-The two user-visible messages are:
+At `Critical` clips are also capped at 60 s, so a thermal shutdown loses at most a minute of
+footage that has not been closed. The cap applies to the clip already running as soon as the
+level is reached; the segment-length setting itself is not changed.
 
-* **High** — "Device is hot. Roadguard has reduced recording quality and paused the map to keep
-  recording."
-* **Critical** — "Device is very hot. Roadguard is recording at the lowest quality it can and
-  has turned off the map, overlays and preview to stay running. Improve airflow or shade the
+The screen row works with the *While recording, dim the screen* setting: from `Elevated` up, a
+setting of "Keep the screen bright" is raised to a dim, and "Black screen after 30 seconds" stays
+black. As with the setting, it applies only while recording and only after 30 s without a touch
+(`docs/architecture.md` §13).
+
+The two user-visible messages, shown as a banner on the driving screen, are:
+
+* **High** — "Device is hot. To keep recording at full resolution, Roadguard has dimmed the
+  screen, paused the map, turned off the burned-in overlay and lowered the frame rate."
+* **Critical** — "Device is very hot. Roadguard is recording at reduced resolution in one-minute
+  clips and has turned off the map and overlays to stay running. Improve airflow or shade the
   phone."
 
 ## 4. Hysteresis
@@ -107,7 +121,7 @@ reliability problem.
   then steps down **one level at a time**. A brief cool patch — a tunnel, a cloud, a moment in
   shade — cannot jump from `Critical` straight back to `Normal`.
 
-`ThermalPolicyTest` (25 tests) covers this directly: immediate escalation, no de-escalation
+`ThermalPolicyTest` covers this directly: immediate escalation, no de-escalation
 before the hold expires, single-step de-escalation after it, and the interaction of the three
 signal sources.
 
@@ -115,7 +129,8 @@ signal sources.
 
 | Mitigation | Applied |
 | --- | --- |
-| Preview frame rate, map budget, UI animation, location interval, weather interval | **Immediately.** None of them touch the encoder. |
+| Screen dimming, map budget, UI animation, location interval, weather interval | **Immediately.** None of them touch the encoder. |
+| Longest clip | **Immediately**, by closing the running clip sooner — never by rebinding. A cap that lifts applies from the next clip. |
 | Resolution, recording frame rate, bitrate, stabilisation, overlay burn-in, second camera | **At the next segment boundary only.** These are bind-time properties of the CameraX session; changing them mid-segment means truncating the file. |
 
 `ThermalPlan.requiresRebindFrom(previous)` is what decides which bucket a change falls into,
@@ -126,8 +141,13 @@ and `SegmentPlanner` schedules the boundary.
 Battery-safe mode (`PowerPolicy.restrain`) adds its own ceilings to whatever the thermal level
 allows, and every one of them only tightens: at least `Reduced` map rendering, no second camera,
 stabilisation or night assist, recording capped at 720p (`qualityCeiling = "HD"`, a ceiling
-rather than a step so a 720p device is not pushed to 480p) and 30 fps, GNSS every two seconds and
-reduced UI animation. Overlays and bitrate are left alone. Its recording changes follow the same
+rather than a step so a 720p device is not pushed to 480p) and 30 fps, GNSS every two seconds,
+weather every 30 minutes at most, reduced UI animation, and clips of at most 60 s — which saves no
+power but limits what is lost if the phone dies anyway. Overlays and bitrate are left alone.
+Battery-safe mode comes on with Battery Saver, when power is disconnected and the power setting
+asks for it, at or below the battery-safe threshold on battery, and also on a charger too weak to
+keep up: a phone that reports charging while its level falls is treated like one on battery
+(`docs/troubleshooting.md` has the details). Its recording changes follow the same
 segment-boundary rule, and a change applies only once it has held for a minute, so a flickering
 car charger cannot rebind the camera every clip. This is the single most important rule in the
 thermal design: **no thermal event ever cuts a recording short.**
@@ -199,9 +219,10 @@ matters; a bench at 22 °C proves nothing.
 
 | Claim | Status |
 | --- | --- |
-| The ladder escalates and de-escalates as specified, including the 90 s hold and single-step descent | **Verified** — `ThermalPolicyTest`, 25 JVM tests, passing |
+| The ladder escalates and de-escalates as specified, including the 90 s hold and single-step descent | **Verified** — unit tested (`ThermalPolicyTest`) |
 | Battery temperature is ignored when a platform signal exists | **Verified** — unit tested |
 | A thermal change never rebinds the camera outside a segment boundary | **Verified in policy** — `SegmentPlannerTest` and `ThermalPlan.requiresRebindFrom`; **no recorded test on a phone** |
 | Simulated values are tagged as simulated everywhere they surface | **Verified** by code inspection and by the provenance type |
 | The thresholds are correct for a Moto G04 in an Australian summer | **No recorded measurement.** This is reasoning, not measurement |
 | Recording survives `Critical` on real hardware | **No recorded test result.** Roadguard has been driven with on real phones, but no record says whether any drive reached `Critical` |
+| On a real phone, clips at `High` stay at full resolution and the banner and dimming appear | **No recorded test result** — one of the drive checks in `docs/testing.md` |

@@ -145,7 +145,7 @@ says so:
 | Thermal thresholds (0.80 / 0.92 / 0.99 headroom) | reasoning about `getThermalHeadroom` semantics and rebind cost | [`thermal-management.md`](thermal-management.md) |
 | Event thresholds (2.5 g medium, etc.) | published telematics figures and the physics of the discriminators | [`event-detection.md`](event-detection.md) |
 | Device-tier thresholds | chosen to sit between common hardware tiers | [`device-profiles.md`](device-profiles.md) |
-| Bitrate model (0.10 / 0.07 bpp) | mid-range values for a moving scene | [`benchmarking.md`](benchmarking.md) |
+| *Recording detail* bitrates (Balanced 8 Mbps and Economy 6 Mbps at 1080p30, H.264) | engineering figures — dedicated dashcams record 1080p at 8–12 Mbps — not measurements from this app | [`device-profiles.md`](device-profiles.md) §3.1, [`benchmarking.md`](benchmarking.md) §2 |
 | `AUTO_MAX_FILL_ZOOM = 1.35` | the point past which Auto is discarding too much road scene | `camera/PreviewFit.kt` |
 | 18-layer map style | draw-call reasoning about an MP1 GPU | [`offline-maps.md`](offline-maps.md) |
 

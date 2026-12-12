@@ -27,7 +27,7 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
 
 > ### Status: complete, building, and in use on real phones
 >
-> The application is fully implemented, 1,266 automated tests pass, Android Lint is clean and both
+> The application is fully implemented, 1,297 automated tests pass, Android Lint is clean and both
 > APKs build and verify. The owner has installed it on real phones and driven with it, many
 > times. What does not exist is a written record of it: there are no
 > screenshots in this repository, no recorded benchmarks and no recorded thermal validation, and
@@ -84,13 +84,15 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
   dies. Battery Saver aside, never while a charger is holding the level or raising it; and the
   clip being recorded is closed cleanly, never cut.
 - **Starts by itself.** With *Start recording automatically* on (the default), recording begins
-  when you open Roadguard and each time you come back to it from another app, not only the first
-  time after a restart. Connecting vehicle power starts it too — or, if you chose *Ask me*, posts a
-  notification to tap. Android does not let a camera start from behind another app or with the
-  screen off, so power that arrives then posts "Power connected - tap to start recording", and
+  each time you come back to Roadguard: when you open it, when you return to it from another app,
+  and when you unlock the phone with Roadguard showing. On a phone left in its cradle on power,
+  waking the screen is enough. Connecting vehicle power starts it too — or, if you chose *Ask me*,
+  posts a notification to tap. Android does not let a camera start from behind another app or with
+  the screen off, so power that arrives then posts "Power connected - tap to start recording", and
   recording starts as soon as Roadguard is on screen. Stop is respected: after you press it,
-  nothing starts by itself until you record by hand. Waking the screen with Roadguard already
-  showing does not, by itself, restart a recording that your power or parking settings ended.
+  nothing starts by itself until you record by hand. On battery, a screen that merely lights up
+  over the lock screen does not restart a recording that your power or parking settings ended;
+  unlocking does, and so does Record, which needs no unlock.
 - **The screen gets out of the way.** While recording, after 30 seconds without a touch the screen
   dims right down (the default on a new install) or, if you choose, goes black apart from a small
   recording line. A touch brings it back, and the touch that wakes a black screen presses nothing
@@ -224,7 +226,7 @@ Two network requests exist in the entire application:
 
 1. the **offline map download**, once; and
 2. **weather**, only if you enable it (off by default), sending your position **rounded to about
-   1.1 km** and nothing else.
+   1.1 km** and no identifier of you or the phone.
 
 Never sent, under any setting: video, audio, GPS, tracks, telemetry, diagnostics or identifiers.
 There is no upload code to disable, no account system, no analytics SDK — and **CI fails the build
@@ -249,7 +251,7 @@ Needs JDK 21 and the Android SDK (platform 37, build tools 37.0.0). Gradle comes
 pinned by version **and SHA-256**.
 
 ```bash
-./gradlew :app:testDebugUnitTest   # 1,266 tests
+./gradlew :app:testDebugUnitTest   # 1,297 tests
 ./gradlew :app:lintDebug
 ./gradlew :app:assembleRelease
 ```
@@ -285,7 +287,7 @@ can actually sideload. See [`docs/build.md`](docs/build.md).
 
 | | |
 | --- | --- |
-| Automated tests | **1,266 pass, 0 fail** — including 153 Compose UI tests that run on the JVM |
+| Automated tests | **1,297 pass, 0 fail** — including 164 Compose UI tests that run on the JVM |
 | Android Lint | clean, against a baseline of four reviewed categories |
 | Debug APK | builds, `apksigner verify` passes |
 | Release APK | builds (minified, resource-shrunk), `apksigner verify` passes |

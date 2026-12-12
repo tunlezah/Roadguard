@@ -12,6 +12,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import com.google.common.truth.Truth.assertThat
 import io.github.tunlezah.roadguard.data.SegmentEntity
+import io.github.tunlezah.roadguard.map.MapInstallState
+import io.github.tunlezah.roadguard.map.MapPackage
+import io.github.tunlezah.roadguard.storage.StorageVolumeOption
 import io.github.tunlezah.roadguard.ui.security.FakeUnlockGate
 import io.github.tunlezah.roadguard.ui.security.LocalUnlockGate
 import io.github.tunlezah.roadguard.ui.storage.StorageContent
@@ -24,9 +27,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * The second lock on the Storage screen: every command that removes footage or its protection
- * waits for an unlock while the phone is locked, runs exactly once after it, and not at all when
- * the unlock is cancelled. Commands that destroy nothing need no unlock.
+ * The second lock on the Storage screen: every command that removes footage or its protection, or
+ * changes where footage goes or which maps the phone keeps, waits for an unlock while the phone is
+ * locked, runs exactly once after it, and not at all when the unlock is cancelled. Commands that
+ * change nothing that needs protecting need no unlock.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w412dp-h892dp-xhdpi")
@@ -63,15 +67,57 @@ class StorageLockUiTest {
         var quarantineEmptied = 0
         var refreshed = 0
         val volumes = mutableListOf<String?>()
+        val mapPackagesSelected = mutableListOf<String>()
+        var mapInstalls = 0
+        var mapRemovals = 0
+        var mapPauses = 0
     }
 
-    private fun showStorage(gate: FakeUnlockGate): Calls {
+    private val victoria = MapPackage(
+        id = "vic",
+        displayName = "Victoria",
+        description = "Street level",
+        downloadUrl = "https://example.invalid/vic.pmtiles",
+        sizeBytes = 400L * 1024 * 1024,
+        sha256 = null,
+        maxZoom = 15,
+        attribution = "",
+        licence = "",
+        coversWholeCountry = false,
+    )
+
+    private val volumes = listOf(
+        StorageVolumeOption(
+            id = "internal",
+            label = "Internal storage",
+            isRemovable = false,
+            totalBytes = 128L * 1024 * 1024 * 1024,
+            freeBytes = 40L * 1024 * 1024 * 1024,
+            isSelected = true,
+        ),
+        StorageVolumeOption(
+            id = "sd",
+            label = "SD card",
+            isRemovable = true,
+            totalBytes = 64L * 1024 * 1024 * 1024,
+            freeBytes = 60L * 1024 * 1024 * 1024,
+            isSelected = false,
+        ),
+    )
+
+    private fun showStorage(
+        gate: FakeUnlockGate,
+        mapInstall: MapInstallState = MapInstallState.NotInstalled,
+    ): Calls {
         val calls = Calls()
         val state = StorageUiState(
             protectedSegments = listOf(segment),
             protectedBytes = segment.sizeBytes,
             quarantineFileCount = 2,
             quarantineBytes = 30L * 1024 * 1024,
+            volumes = volumes,
+            mapPackages = listOf(victoria),
+            mapInstall = mapInstall,
         )
         compose.setContent {
             RoadguardTheme {
@@ -85,10 +131,10 @@ class StorageLockUiTest {
                         onFreeSpaceNow = { calls.freeSpace++ },
                         onUnprotect = { calls.unprotected += it },
                         onDeleteProtected = { calls.deleted += it },
-                        onSelectMapPackage = {},
-                        onInstallMap = {},
-                        onPauseMapInstall = {},
-                        onRemoveMap = {},
+                        onSelectMapPackage = { calls.mapPackagesSelected += it.id },
+                        onInstallMap = { calls.mapInstalls++ },
+                        onPauseMapInstall = { calls.mapPauses++ },
+                        onRemoveMap = { calls.mapRemovals++ },
                         onActionShown = {},
                         onDeleteQuarantined = { calls.quarantineEmptied++ },
                     )
@@ -131,6 +177,28 @@ class StorageLockUiTest {
         compose.onNodeWithText("Delete").performClick()
     }
 
+    private fun chooseSdCard() {
+        scrollTo(hasText("SD card (removable)"))
+        compose.onNodeWithText("SD card (removable)").performClick()
+    }
+
+    private fun chooseVictoria() {
+        scrollTo(hasText("Victoria"))
+        compose.onNodeWithText("Victoria").performClick()
+    }
+
+    private fun downloadMap() {
+        scrollTo(hasText("Download map"))
+        compose.onNodeWithText("Download map").performClick()
+    }
+
+    private fun removeMap() {
+        scrollTo(hasText("Remove map"))
+        compose.onNodeWithText("Remove map").performClick()
+    }
+
+    private val installedMap = MapInstallState.Installed(packageId = "vic", sizeBytes = 400L * 1024 * 1024, installedAtEpochMs = 0L)
+
     private fun succeed(gate: FakeUnlockGate) {
         compose.runOnIdle { gate.succeed() }
         compose.waitForIdle()
@@ -142,9 +210,13 @@ class StorageLockUiTest {
     }
 
     /** Does [act] on a locked phone: nothing until the unlock, then exactly once. */
-    private fun assertGated(act: () -> Unit, count: (Calls) -> Int) {
+    private fun assertGated(
+        act: () -> Unit,
+        mapInstall: MapInstallState = MapInstallState.NotInstalled,
+        count: (Calls) -> Int,
+    ) {
         val gate = FakeUnlockGate(locked = true)
-        val calls = showStorage(gate)
+        val calls = showStorage(gate, mapInstall)
         act()
         compose.waitForIdle()
         assertThat(count(calls)).isEqualTo(0)
@@ -154,9 +226,13 @@ class StorageLockUiTest {
     }
 
     /** Does [act] on a locked phone and cancels the unlock: nothing happens. */
-    private fun assertCancelled(act: () -> Unit, count: (Calls) -> Int) {
+    private fun assertCancelled(
+        act: () -> Unit,
+        mapInstall: MapInstallState = MapInstallState.NotInstalled,
+        count: (Calls) -> Int,
+    ) {
         val gate = FakeUnlockGate(locked = true)
-        val calls = showStorage(gate)
+        val calls = showStorage(gate, mapInstall)
         act()
         cancel(gate)
         assertThat(count(calls)).isEqualTo(0)
@@ -201,6 +277,91 @@ class StorageLockUiTest {
     @Test
     fun `emptying quarantine waits for an unlock and happens once`() {
         assertGated(::emptyQuarantine) { it.quarantineEmptied }
+    }
+
+    @Test
+    fun `choosing where to record waits for an unlock and happens once`() {
+        assertGated(::chooseSdCard) { it.volumes.size }
+    }
+
+    @Test
+    fun `choosing where to record does nothing when the unlock is cancelled`() {
+        assertCancelled(::chooseSdCard) { it.volumes.size }
+    }
+
+    @Test
+    fun `choosing a map region waits for an unlock and happens once`() {
+        assertGated(::chooseVictoria) { it.mapPackagesSelected.size }
+    }
+
+    @Test
+    fun `choosing a map region does nothing when the unlock is cancelled`() {
+        assertCancelled(::chooseVictoria) { it.mapPackagesSelected.size }
+    }
+
+    @Test
+    fun `downloading a map waits for an unlock and happens once`() {
+        assertGated(::downloadMap) { it.mapInstalls }
+    }
+
+    @Test
+    fun `downloading a map does nothing when the unlock is cancelled`() {
+        assertCancelled(::downloadMap) { it.mapInstalls }
+    }
+
+    @Test
+    fun `removing a map waits for an unlock and happens once`() {
+        assertGated(::removeMap, installedMap) { it.mapRemovals }
+    }
+
+    @Test
+    fun `removing a map does nothing when the unlock is cancelled`() {
+        assertCancelled(::removeMap, installedMap) { it.mapRemovals }
+    }
+
+    @Test
+    fun `with the phone unlocked the volume and map commands run straight away`() {
+        val gate = FakeUnlockGate(locked = false)
+        val calls = showStorage(gate)
+
+        chooseSdCard()
+        chooseVictoria()
+        downloadMap()
+        compose.waitForIdle()
+
+        assertThat(calls.volumes).containsExactly("sd")
+        assertThat(calls.mapPackagesSelected).containsExactly("vic")
+        assertThat(calls.mapInstalls).isEqualTo(1)
+        assertThat(gate.unlockRequests).isEqualTo(0)
+    }
+
+    @Test
+    fun `with the phone unlocked removing a map runs straight away`() {
+        val gate = FakeUnlockGate(locked = false)
+        val calls = showStorage(gate, installedMap)
+
+        removeMap()
+        compose.waitForIdle()
+
+        assertThat(calls.mapRemovals).isEqualTo(1)
+        assertThat(gate.unlockRequests).isEqualTo(0)
+    }
+
+    @Test
+    fun `pausing a map download needs no unlock`() {
+        // Pausing only stops a download part-way; it removes nothing and changes no choice.
+        val gate = FakeUnlockGate(locked = true)
+        val calls = showStorage(
+            gate,
+            MapInstallState.Downloading(packageId = "vic", bytesDownloaded = 1L, totalBytes = 10L, bytesPerSecond = null),
+        )
+
+        scrollTo(hasText("Pause"))
+        compose.onNodeWithText("Pause").performClick()
+        compose.waitForIdle()
+
+        assertThat(calls.mapPauses).isEqualTo(1)
+        assertThat(gate.unlockRequests).isEqualTo(0)
     }
 
     @Test

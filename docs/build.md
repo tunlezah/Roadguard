@@ -35,7 +35,7 @@ else.
 ```bash
 ./gradlew :app:assembleDebug          # debug APK
 ./gradlew :app:assembleRelease        # release APK (minified, resource-shrunk)
-./gradlew :app:testDebugUnitTest      # 523 JVM tests, including 77 Compose UI tests
+./gradlew :app:testDebugUnitTest      # 1,297 JVM tests, including 164 Compose UI tests
 ./gradlew :app:lintDebug              # Android Lint, abortOnError = true
 ./gradlew :app:lintVitalRelease       # the release-blocking lint subset
 ```
@@ -118,7 +118,7 @@ export ROADGUARD_KEY_PASSWORD=…
 ### When no key is supplied
 
 `assembleRelease` **falls back to the Android debug key** and stamps the version name
-`1.1.0-unsigned-release`. This is deliberate: CI must produce an APK you can actually sideload,
+`1.3.0-unsigned-release`. This is deliberate: CI must produce an APK you can actually sideload,
 and a build that silently emits an unsigned, uninstallable APK is worse than one that says what
 it did.
 
@@ -193,6 +193,10 @@ archive the app would reject. See `docs/offline-maps.md` §5.
 * `dependencyResolutionManagement` in `settings.gradle.kts` declares the repositories
   explicitly, in order.
 * CI pins JDK 21, SDK platform 37.1 and build tools 37.0.0 by exact version.
+* Every third-party action in both workflows is pinned to a full commit SHA, with the release
+  tag it corresponds to in a comment (for example
+  `actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0`), so a moved tag cannot
+  change what CI runs.
 * The generated assets — launcher icons, Material icon drawables, map glyphs and sprites, map
   styles — are produced by scripts in `tools/`, committed, and re-derivable:
 
@@ -245,7 +249,7 @@ Reproduced from a clean invocation of the commands in §2 in this environment:
 
 | | |
 | --- | --- |
-| Unit tests | **523 tests, 0 failures, 0 errors, 0 skipped** |
+| Unit tests | **1,297 tests, 0 failures, 0 errors, 0 skipped** |
 | Lint | clean against the baseline in §10 |
 | Debug APK | builds; `apksigner verify` passes |
 | Release APK | builds; `apksigner verify` passes |

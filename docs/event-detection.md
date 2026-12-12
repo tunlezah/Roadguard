@@ -59,6 +59,12 @@ and it can be dumped to a trace file for offline analysis.
 Sampling is at 100 Hz — deliberately under the 200 Hz threshold that would require
 `HIGH_SAMPLING_RATE_SENSORS`.
 
+Samples reach the detector through a buffer of `SAMPLE_BUFFER = 1024` samples
+(`EventSensorSource`), about ten seconds at 100 Hz, so the sensor thread never blocks while the
+recorder's dispatcher is busy with a rollover or a rebind. If the detector falls further behind
+than that, the samples that do not fit are dropped — but counted (`droppedSamples`) and logged
+rather than lost silently, so an impact that fell in a gap leaves a trace of why it was missed.
+
 ### Stage 2 — candidate window
 
 A sample above the sensitivity's `peakThresholdG` opens a window that closes
@@ -174,6 +180,17 @@ pre 10/15/30/45/60 s, post 30/60/90/120 s.
 Protection itself is a sidecar file plus an index row, and no file is ever moved. See
 `docs/storage.md` §5.
 
+**The clip holding the event is closed early.** An MP4 is only playable once it is closed, so
+when an impact is accepted — or the driver presses **Protect** — the clip being written is
+shortened to end `EVENT_TAIL_MS = 10 s` after what it has recorded so far
+(`SegmentTargets.afterEvent`), so the moment is on the disk and playable even if the phone does
+not survive what follows. The protection window's remainder is claimed from the next clip by
+time overlap, so nothing is taken out of the protected window. At most one early close happens a
+minute (`EARLY_CLOSE_COOLDOWN_MS = 60 s`): a run of potholes would otherwise cut the recording
+into ten-second fragments. A later event inside that minute is still protected; its clip just
+runs to its ordinary end. A clip is only ever shortened by this, never lengthened. The 10 s tail
+is reasoned, not instrumented.
+
 ## 7. Manual protection
 
 A **Protect** button on the main screen creates an `EventKind.Manual` event at the current
@@ -215,6 +232,8 @@ saying "keep this", and that judgement outranks any classifier.
 | Every stage behaves as specified — windowing, feature extraction, each discriminator, the confidence arithmetic, the cooldown | **Verified** — `ImpactDetectorTest`, 19 JVM tests, passing |
 | Synthetic traces (pothole, speed bump, handling, braking, impact) classify as intended | **Verified** — `SensorTraceTest`, 16 JVM tests, passing |
 | Boundary-straddling events protect both segments; in-progress segments count only to *now*; crash-interrupted events are recoverable | **Verified** — `ProtectionPlannerTest`, 25 JVM tests, passing |
+| The early-close rule: 10 s tail, 60 s cooldown, never lengthens a clip | Unit tested, `SegmentTargetsTest`. The controller wiring that applies it has no controller-level test |
+| Dropped samples are counted rather than lost silently | Unit tested, `DropCounterTest` |
 | The thresholds are right for a real vehicle | **Not verified.** No recorded drive traces. This is reasoning |
 | Detection latency and protection under a real impact | **No recorded measurement.** No detection latency has been measured and no result under a real impact has been written down |
 | The brake indicator engages, escalates, holds, releases and expires as specified, across normal and thermally degraded fix rates | **Verified** — `BrakeDetectorTest`, 20 JVM tests, passing |

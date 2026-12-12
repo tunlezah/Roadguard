@@ -16,7 +16,7 @@ the second wins.
 
 * **The UI is fully implemented** and reviewed: `ui/main/`, `ui/settings/`, `ui/gallery/`,
   `ui/diagnostics/`, `ui/storage/`, `ui/firstrun/`, `ui/about/`.
-* **67 Compose UI tests** run on every push and assert the semantics, structure and behaviour of
+* **164 Compose UI tests** run on every push and assert the semantics, structure and behaviour of
   the driving screen, the settings primitives, the on-video chrome and all four themes. They do
   not assert appearance — Robolectric draws nothing — but they do prove the composables compose
   and behave. See `docs/testing.md` §3.

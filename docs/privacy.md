@@ -20,22 +20,28 @@ because only two files in the codebase touch the network at all
 
 | | |
 | --- | --- |
-| When | First run, or when the user re-installs the map |
+| When | First run, or when the user installs another region, retries a failed download or re-installs the map |
 | To | The map archive URL in `assets/map_packages.json` (a GitHub release asset) |
-| Sent | An HTTP GET, a `Range` header when resuming, and the User-Agent `Roadguard/1.0 (offline dashcam; +https://github.com/tunlezah/Roadguard)` |
+| Sent | An HTTP GET; when resuming, a `Range` header and an `If-Range` header carrying the validator the server itself gave for the file (its `ETag` or `Last-Modified`); and the User-Agent `Roadguard/1.0 (offline dashcam; +https://github.com/tunlezah/Roadguard)` |
 | Not sent | Nothing else. No identifier, no location, no device details beyond what any HTTP client reveals |
 | After | Never again. The map renders from the local file; no tile server, glyph server or sprite server is ever contacted |
 
 ### 1.2 Weather — only if you turn it on
 
-Weather is **off by default**. When enabled:
+Weather is **off by default**. When enabled, this is exactly what `weather/WeatherRepository.kt`
+and `weather/OpenMeteoWeatherSource.kt` do:
 
 | | |
 | --- | --- |
-| When | At most every 15 minutes while recording, stretching to every 120 minutes when the device is hot |
+| When | Only while Roadguard is on screen, whether or not it is recording: the weather loop starts each time the app comes to the foreground and stops when it leaves. It checks at once and then every 5 minutes, and makes a request when no weather has been fetched since the app started, when the last weather is older than the refresh interval, or when the phone is more than 20 km from where the last request was made. The refresh interval is 15 minutes normally, 30 minutes when the phone is warm (`Elevated`) or in battery-safe mode, 60 minutes at `High` and 120 minutes at `Critical`. A failed request is tried again at the next 5-minute check |
 | To | `https://api.open-meteo.com/v1/forecast` |
-| Sent | **Your position rounded to two decimal places** (about 1.1 km) and a list of field names |
-| Not sent | No identifier. No session. No track. No history. No timestamp beyond the request itself. No locale |
+| Sent | **Your position rounded to two decimal places** — a grid about 1.1 km north–south and 0.8–1.1 km east–west across Australia, so the position sent is within about half a kilometre of the real one; the names of four current-conditions fields (temperature, precipitation, weather code, wind speed); `wind_speed_unit=kmh` and `timezone=auto`; and the same User-Agent as the map download, which names the app, not the phone or its owner |
+| Not sent | No account, device or installation identifier. No session. No history. No timestamp beyond the request itself. No locale |
+
+Like any HTTP request, each one reaches Open-Meteo from the phone's network address. The
+requests carry no identifier that links them, but a series of them made during a drive — one
+every 20 km travelled, or every refresh interval while the app is on screen — tells Open-Meteo
+roughly where that address was at those times, to within the rounding above.
 
 The rounding is the point. Two decimal places cannot identify a street, let alone a house, and
 it is far finer than any weather model's own grid — so nothing is lost meteorologically and a
@@ -45,9 +51,10 @@ be used.
 
 ### 1.3 That is the whole list
 
-**Never sent, anywhere, under any setting:** video, audio, GPS coordinates, GPX tracks, speed,
-event records, diagnostics, crash data, device identifiers, usage statistics, settings, or
-anything derived from them.
+**Never sent, anywhere, under any setting:** video, audio, GPS coordinates (beyond the rounded
+weather position in §1.2, and only with weather on), GPX tracks, speed, event records,
+diagnostics, crash data, device identifiers, usage statistics, settings, or anything derived
+from them.
 
 ## 2. Enforced, not just promised
 
@@ -107,6 +114,7 @@ Everything lives under `Android/data/io.github.tunlezah.roadguard/files/`.
 | --- | --- | --- |
 | Video segments | `recordings/*.mp4` | the loop budget; protected files are kept until you delete them |
 | Protection marks | `recordings/*.protected.json` | deleted with the segment |
+| Unreadable recordings | `quarantine/` | deleted 14 days after they were moved there, unless one is the only copy of protected footage; **Delete unreadable files** on the Storage screen removes them all (`docs/storage.md` §6.2) |
 | GPS coordinates burned into video | inside the `.mp4` pixels | the "coordinates" overlay toggle — **off by default** |
 | GPS in video metadata | `.mp4` metadata | the GPS storage setting |
 | GPX tracks | `tracks/*.gpx` | the "Save a GPX track of each trip" switch, **on** by default; one file per trip, deleted with the trip's last clip |
@@ -135,6 +143,15 @@ location engine already has and asks GNSS for nothing more; and the Diagnostics 
 on reminders deliberately leaves out their coordinates and names. Deleting a place deletes its
 row.
 
+No notification ever names a reminder place: the notification, which the lock screen shows, says
+"Parked at a reminder place". The banner on the driving screen shows the place's name only while
+the phone is unlocked.
+
+**Recordings are not encrypted.** Clips, tracks and the database sit in the app's own storage
+as ordinary files, protected only by Android's app sandbox and whatever storage encryption the
+phone itself applies, not by anything Roadguard adds; anyone with USB access to an unlocked phone
+can copy them. Nor do they carry tamper evidence.
+
 Uninstalling Roadguard deletes all of it. That is the flip side of using app-specific storage,
 and it means "how do I remove everything" has a one-step answer — but also that you must export
 anything you want to keep first. The app says so.
@@ -149,8 +166,23 @@ anything you want to keep first. The app says so.
   declares that one intent so Roadguard can tell whether any app would answer it and offer the
   share sheet instead of an empty chooser; it grants no access to anything.
 * Nothing is ever shared automatically.
-* A shared video contains whatever overlays you enabled — including coordinates, if you turned
-  them on. Check before you send footage to anyone.
+* A shared video carries whatever was burned into it when it was recorded — the date and time,
+  the speed, and coordinates or weather if those overlays were on then — and nothing can take it
+  out afterwards. Check before you send footage to anyone.
+
+### On the lock screen
+
+Roadguard shows over the lock screen, so a phone locked in its cradle still shows, and can still
+stop, the recording. A person holding the locked phone **can**, without unlocking it: use the
+driving screen (record, stop, protect a clip, show or hide the map, zoom the preview, re-centre
+the map, silence a reminder), browse the list of recordings, play a clip, and read About.
+
+They **cannot**, without the device unlock: delete a clip or a trip's clips, remove protection,
+share a clip, open or share a GPX track, switch the microphone on or off, retry the map
+download, or open any other screen — Settings, Storage, Diagnostics, Location reminders or the
+place editor. When the phone locks with one of those screens open, the app returns to the driving
+screen. So a locked phone shows the footage it holds, but does not let anyone take it away,
+destroy it, or read the saved places and settings.
 
 ## 6. Diagnostics reports
 

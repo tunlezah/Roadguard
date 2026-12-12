@@ -15,7 +15,7 @@
 
 | Metric | Value |
 | --- | --- |
-| Unit test suite | **522 tests, 0 failures, 0 errors, 0 skipped** (445 plain JVM, 77 Compose UI) |
+| Unit test suite | **1,297 tests, 0 failures, 0 errors, 0 skipped**, of which 164 are Compose UI tests run on the JVM |
 | Unit test wall clock | ~31 s of test execution (warm Gradle, configuration cache hit) |
 | Debug APK | 83,986,408 bytes (80.1 MiB) |
 | Release APK | 38,408,961 bytes (36.6 MiB) |
@@ -32,39 +32,46 @@ Sizes move with every dependency bump. Treat them as a snapshot, not a budget.
 
 ## 2. Storage per hour *(calculated, not measured)*
 
-Roadguard cannot choose the codec or the bitrate — CameraX 1.6 derives both from the device's
-own encoder profiles (see `docs/architecture.md` §9). So these are the figures the app's own
-bitrate model predicts, using bits-per-pixel-per-frame: **0.10 bpp for H.264** and **0.07 bpp
-for HEVC**, both mid-range values for "legible detail in a moving scene".
+Roadguard cannot choose the codec — CameraX 1.6 derives it from the device's own encoder
+profiles (see `docs/architecture.md` §9) — but it does ask for a bitrate. The *Recording detail*
+setting picks it from a table (`RecordingProfileSelector.tableBitrate`): figures for H.264 at
+30 fps, scaled by (fps / 30)^0.75 for other frame rates and by 0.7 for HEVC. "Highest detail"
+leaves the bitrate to the phone. The tables below are that table turned into storage, as
+arithmetic: 1 Mbps is 0.45 GB an hour, and "5 GB" here is 5 × 10⁹ bytes.
 
-### H.264 at 0.10 bpp
+### Balanced (the default), H.264
 
-| Profile | Bitrate | Per hour | 5 GB loop holds |
+| Profile | Bitrate | Per hour | 5 GB holds |
 | --- | --- | --- | --- |
-| 480p30 | 1.04 Mbps | 0.47 GB | 11.5 h |
-| **720p30** *(Auto on `Baseline`)* | 2.76 Mbps | 1.24 GB | **4.3 h** |
-| **1080p30** *(Auto on `Standard`/`Capable`)* | 6.22 Mbps | 2.80 GB | **1.9 h** |
-| 1080p60 | 12.44 Mbps | 5.60 GB | 1.0 h |
-| 2160p30 | 24.88 Mbps | 11.20 GB | 0.5 h |
+| 480p30 | 2.5 Mbps | 1.13 GB | 4.4 h |
+| 720p30 | 5 Mbps | 2.25 GB | 2.2 h |
+| **1080p30** *(Auto, where a hardware encoder confirms it)* | 8 Mbps | 3.60 GB | **about 83 min** |
+| 1080p60 | 13.5 Mbps | 6.05 GB | about 50 min |
+| 2160p30 | 24 Mbps | 10.80 GB | about 28 min |
 
-### HEVC at 0.07 bpp
+### Longest recording (`Economy`), H.264
 
-| Profile | Bitrate | Per hour | 5 GB loop holds |
+| Profile | Bitrate | Per hour | 5 GB holds |
 | --- | --- | --- | --- |
-| 480p30 | 0.73 Mbps | 0.33 GB | 16.4 h |
-| 720p30 | 1.94 Mbps | 0.87 GB | 6.2 h |
-| 1080p30 | 4.35 Mbps | 1.96 GB | 2.7 h |
-| 1080p60 | 8.71 Mbps | 3.92 GB | 1.4 h |
-| 2160p30 | 17.42 Mbps | 7.84 GB | 0.7 h |
+| 480p30 | 1.8 Mbps | 0.81 GB | 6.2 h |
+| 720p30 | 3.5 Mbps | 1.58 GB | 3.2 h |
+| 1080p30 | 6 Mbps | 2.70 GB | 1.9 h |
+| 1080p60 | 10.1 Mbps | 4.54 GB | 1.1 h |
+| 2160p30 | 18 Mbps | 8.10 GB | about 37 min |
 
-**Real device bitrates will differ, possibly by a factor of two.** Vendor `CamcorderProfile`
-figures are frequently more generous than 0.10 bpp — 1080p30 at 17–20 Mbps is common — which
-would cut the 5 GB loop from 1.9 hours to under 40 minutes.
+HEVC takes 0.7 of each figure: Balanced 1080p30 in HEVC is 5.6 Mbps, 2.52 GB an hour, and 5 GB
+holds about two hours. The thermal plan lowers the figure further at `High` (×0.85) and
+`Critical` (×0.70), and the result is always held inside the range the encoder reports.
 
-That is precisely why the app does not ship this table. The Storage screen reports a
-**measured** bytes-per-second from the files *this* device actually wrote, and derives loop
-coverage from that, tagged `[measured]`. The arithmetic above exists to explain the design
-(and to justify the 5 GB default being on the small side of comfortable), not to make a promise.
+**"Highest detail" can cost twice as much or more.** A phone's own encoder profile commonly asks
+for 1080p30 at 17–20 Mbps, which puts 5 GB at about 33–39 minutes. That is why Balanced is the
+default.
+
+The loop setting's "5 GB" is 5 GiB, about 7 % more than the 5 × 10⁹ bytes used above, and
+trimming keeps the loop between 90 % and 97 % of its budget, so the two roughly cancel. Treat the
+figures as arithmetic, not as a promise: the encoder has the last word on the bitrate it actually
+delivers. The Storage screen reports a **measured** bytes-per-second from the files *this*
+device actually wrote, and derives loop coverage from that, tagged `[measured]`.
 
 ## 3. What the CPU probe measures — and what it does not
 

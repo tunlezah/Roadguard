@@ -94,6 +94,13 @@ What changed to make it a running feature rather than a class nobody called:
 
 * **One track per trip.** `location/TrackRecorder.kt` owns the writer for the trip being
   recorded. A relaunch that continues a trip reopens and appends to the same file.
+* **A track that lost its ending is repaired when it is reopened.** A power loss, or a kill
+  between the page cache and the disk, can leave the file cut off mid-append: half a point, half
+  the closing tags, or the zero bytes a filesystem leaves when it extended a file and never wrote
+  the data. Appending after that would bury the damage inside the document, so on reopen the
+  writer cuts the file back to the end of the last whole `</trkpt>` (or, with no point, to the
+  start of the track segment) and writes the closing tags again. Every whole point is kept. A
+  file without even a track segment starts again empty.
 * **Not every fix is a point.** `location/TrackPointFilter.kt` writes a fix when the vehicle has
   moved at least 5 m since the last written point, or every 30 s while stationary so a stop is
   visible; distance is only counted for movement, so GNSS wander while parked does not add
@@ -105,7 +112,9 @@ What changed to make it a running feature rather than a class nobody called:
 * **The file is named after the trip.** It opens as *Roadguard trip 19 Sep 2026 08:12* and, once
   the trip is closed and named, its two `<name>` elements are rewritten to
   *Harrison → Braddon · 19 Sep 2026 08:12* through a temporary file and an atomic rename, so a
-  map app shows the drive rather than a timestamp.
+  map app shows the drive rather than a timestamp. The temporary file is synced before the
+  rename and the directory after it, so a power loss soon after cannot leave the name pointing at
+  data that never reached the disk.
 
 Tracks live in `tracks/` under Roadguard's own storage, beside `recordings/`. Sizes: about 200
 bytes a point, so a one-hour drive is a few hundred kilobytes.
@@ -176,7 +185,7 @@ without going back to the list.
 | The PMTiles reader and vector-tile decoder read those tiles | **Verified** against a hand-built archive, `PmtilesReaderTest`; the same code decoded the published tiles in the research step |
 | The ranking rules produce the names above for the test points | **Verified**, `PlaceRankingTest`, `TripNamingTest` |
 | The gap rule groups and continues trips as described | **Verified**, `TripAssemblerTest` |
-| The GPX file is valid after every append, reopens, renames and reads back | **Verified**, `GpxWriterTest` |
+| The GPX file is valid after every append, reopens, renames and reads back; a cut-off file is repaired on reopen, keeping every whole point | **Verified**, `GpxWriterTest` |
 | The 1→2 migration matches the exported schema and keeps existing clips | **Verified**, `RoadguardMigrationTest` |
 | CoMaps and Organic Maps declare GPX view filters | **Verified** by reading their manifests; **no recorded test** on a phone, like every other share path in this app |
 | A trip is recorded, named and opened end to end on a device | **No recorded test result.** Roadguard has recorded real drives on phones, but no end-to-end test of a trip being named and opened has been written down |

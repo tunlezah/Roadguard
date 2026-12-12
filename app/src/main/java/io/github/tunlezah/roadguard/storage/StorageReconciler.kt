@@ -16,7 +16,7 @@ import kotlin.math.abs
 /**
  * Brings the index and the filesystem back into agreement, once, at start-up.
  *
- * Roadguard assumes the last run ended badly, because sooner or later it did. Nine things can be
+ * Roadguard assumes the last run ended badly, because sooner or later it did. Ten things can be
  * out of step, and each has a defined repair:
  *
  * | Situation | Cause | Repair |
@@ -559,14 +559,19 @@ class StorageReconciler(
                 }
                 is Mp4Salvage.Outcome.Salvaged -> {
                     if (row != null) {
-                        val current = segments.byId(row.id)
-                        if (current == null) {
+                        // Only what salvage determined is written, so a protection applied while
+                        // the clip was copied stays. Whether the row still exists is the update's
+                        // own answer: a row deleted after this read would otherwise leave the copy
+                        // in the recordings folder with no row, to be adopted at the next start.
+                        val label = segments.byId(row.id)?.let { recoveredLabel(it.profileLabel) }
+                        val changed = label != null &&
+                            segments.markSalvaged(row.id, outcome.durationMs, outcome.sizeBytes, label) > 0
+                        if (!changed) {
                             // Deleted while it was being copied. The user's choice stands; the
                             // original is still in quarantine.
                             outcome.file.delete()
                             return "; not salvaged: its entry was removed from the index while it was copied, the original kept in quarantine"
                         }
-                        segments.update(recoveredRow(current, outcome))
                     } else {
                         insertOrphan(item, outcome)
                         orphansInserted++
@@ -700,13 +705,9 @@ class StorageReconciler(
         hasAudio = entity.hasAudio,
     )
 
-    /** The row of a salvaged clip: whole now, as long as what was rebuilt, and marked as recovered. */
-    private fun recoveredRow(entity: SegmentEntity, rebuilt: Mp4Salvage.Outcome.Salvaged) = entity.copy(
-        isComplete = true,
-        durationMs = rebuilt.durationMs,
-        sizeBytes = rebuilt.sizeBytes,
-        profileLabel = if (entity.profileLabel.endsWith(RECOVERED_SUFFIX)) entity.profileLabel else entity.profileLabel + RECOVERED_SUFFIX,
-    )
+    /** The profile label of a salvaged clip: marked as recovered, once. */
+    private fun recoveredLabel(label: String) =
+        if (label.endsWith(RECOVERED_SUFFIX)) label else label + RECOVERED_SUFFIX
 
     /**
      * Indexes a file found on disk.

@@ -103,7 +103,7 @@ data class RecordingProfile(
  *
  * The driver's [BitrateSetting] picks a figure from [tableBitrate]. `Balanced`, the default,
  * gives 1080p30 8 Mbps where a phone's own encoder profile typically asks for 17-20 Mbps: a 5 GB
- * loop then holds about 83 minutes instead of 35-40, and 8 Mbps is the conventional floor for
+ * loop then holds about 83 minutes instead of 33-39, and 8 Mbps is the conventional floor for
  * plates that stay readable in motion with hardware H.264. `DeviceDefault` hands the choice back
  * to the phone. Thermal [ThermalPlan.bitrateScale] multiplies whichever figure applies, and the
  * result is held inside the range the encoder reports.
