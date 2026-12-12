@@ -326,20 +326,30 @@ jobs:
           python3 - <<'PY'
           import json, os
           path = "app/src/main/assets/map_packages.json"
-          document = json.load(open(path))
+          document = json.load(open(path, encoding="utf-8"))
           tag = os.environ["TAG"]
+          matched = 0
           for entry in document["packages"]:
               if entry["id"] == "australia-shortbread":
+                  matched += 1
                   entry["sizeBytes"] = int(os.environ["MAP_BYTES"])
                   entry["sha256"] = os.environ["MAP_SHA"]
                   entry["downloadUrl"] = (
                       f"https://github.com/{os.environ['REPO']}/releases/download/{tag}/"
                       "australia-shortbread.pmtiles"
                   )
-          with open(path, "w") as handle:
-              json.dump(document, handle, indent=2)
-              handle.write("\n")
-          print(open(path).read())
+          if matched == 0:
+              # Nothing to point at the new archive. Rewriting the file anyway would commit a
+              # re-encoding of it that changes no package, so it is left exactly as it is.
+              print("::warning::the catalogue has no package with id australia-shortbread; "
+                    "it was left unchanged")
+          else:
+              # ensure_ascii=False keeps characters such as the copyright sign as they are in
+              # the file, so the commit contains the changed entry and nothing else.
+              with open(path, "w", encoding="utf-8") as handle:
+                  json.dump(document, handle, indent=2, ensure_ascii=False)
+                  handle.write("\n")
+              print(open(path, encoding="utf-8").read())
           PY
         env:
           TAG: ${{ inputs.tag }}
