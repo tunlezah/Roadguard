@@ -105,6 +105,21 @@ class Mp4InspectorTest {
     }
 
     @Test
+    fun `a media box whose 64-bit size was never filled in runs to the end of the file`() {
+        // ftyp, then a media header with the 64-bit form's size left at zero by a muxer that was
+        // stopped before it wrote the real one. That is a truncated recording, not an unreadable file.
+        val ftyp = byteArrayOf(0, 0, 0, 16) + "ftypisom".toByteArray(Charsets.US_ASCII) + ByteArray(4)
+        val mdat = byteArrayOf(0, 0, 0, 1) + "mdat".toByteArray(Charsets.US_ASCII) + ByteArray(8) + ByteArray(40 * 1024)
+        val file = write("placeholder.mp4", ftyp + mdat)
+
+        val boxes = Mp4Inspector.topLevelBoxes(file)
+
+        assertThat(boxes.map { it.type }).containsExactly("ftyp", "mdat").inOrder()
+        assertThat(boxes.last().size).isEqualTo(mdat.size.toLong())
+        assertThat(Mp4Inspector.inspect(file)).isInstanceOf(Mp4Verdict.TruncatedNoIndex::class.java)
+    }
+
+    @Test
     fun `an index box cut short at the end of the file does not count as an index`() {
         // The index claims 64 bytes; only 20 of them made it to the disk.
         val whole = mp4(indexBytes = 64)

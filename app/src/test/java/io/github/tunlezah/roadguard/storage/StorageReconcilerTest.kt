@@ -34,7 +34,10 @@ import java.io.File
  * folder with no earlier recording never empties the index, and that an unreadable folder stops
  * the pass altogether. The rest pin the repairs that are meant to happen: an interrupted clip is
  * recovered or quarantined by what its file contains, a finished clip whose end never reached the
- * disk is quarantined rather than listed as playable, and a file the index lost is adopted.
+ * disk is quarantined rather than listed as playable, and a file the index lost is adopted. A
+ * quarantined clip that holds real H.264 video is then salvaged into a playable copy, and one that
+ * salvage has any doubt about -- the zero-filled stand-ins most tests here use, or a clip with sound
+ * -- stays quarantined exactly as before.
  *
  * `MediaMetadataRetriever` is a shadow here, so a file is declared playable by registering a
  * duration for its path; the box scan that decides "index present or not" runs on real bytes.
@@ -277,6 +280,104 @@ class StorageReconcilerTest {
         assertThat(File(storage.layout.quarantine, "RG_lost.mp4").exists()).isTrue()
     }
 
+    // ── Clips with no index are salvaged ────────────────────────────────────────────────
+    //
+    // The salvaged copy is checked with Mp4Inspector, whose platform reader is a shadow here: a
+    // test declares what that reader will say about the copy by registering metadata for the
+    // path salvage writes it to before the check.
+
+    @Test
+    fun `an interrupted clip with no index is salvaged from a donor, and its original kept in quarantine`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        File(storage.layout.recordings, "RG_0.mp4").writeBytes(fixture())
+        insert(salvageRow("RG_1.mp4", complete = false, startedAt = 5_000L))
+        val truncated = writeFixtureCut("RG_1.mp4")
+        platformWillRead("RG_1.mp4")
+
+        val report = reconciler.reconcile()
+
+        assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(1)
+        assertWithMessage(report.toString()).that(report.quarantined).isEqualTo(1)
+        assertThat(report.summary()).contains("1 salvaged")
+        assertThat(report.notes.single()).contains("salvaged 59 frames")
+        val row = database.segments().byFileName("RG_1.mp4")!!
+        assertThat(row.isComplete).isTrue()
+        assertThat(row.profileLabel).isEqualTo("test (recovered)")
+        assertThat(row.durationMs).isEqualTo(59 * 1_000L / 15)
+        val rebuilt = File(storage.layout.recordings, "RG_1.mp4")
+        assertThat(Mp4Inspector.hasWholeIndex(Mp4Inspector.topLevelBoxes(rebuilt))).isTrue()
+        assertThat(row.sizeBytes).isEqualTo(rebuilt.length())
+        // The original, untouched, in quarantine.
+        assertThat(File(storage.layout.quarantine, "RG_1.mp4").readBytes()).isEqualTo(truncated)
+    }
+
+    @Test
+    fun `a clip recorded with sound is quarantined and not salvaged`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        File(storage.layout.recordings, "RG_0.mp4").writeBytes(fixture())
+        insert(salvageRow("RG_1.mp4", complete = false, startedAt = 5_000L).copy(hasAudio = true))
+        writeFixtureCut("RG_1.mp4")
+        platformWillRead("RG_1.mp4")
+
+        val report = reconciler.reconcile()
+
+        assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(0)
+        assertWithMessage(report.toString()).that(report.quarantined).isEqualTo(1)
+        assertThat(report.notes.single()).contains("audio")
+        assertThat(database.segments().byFileName("RG_1.mp4")).isNull()
+        assertThat(File(storage.layout.recordings, "RG_1.mp4").exists()).isFalse()
+        assertThat(File(storage.layout.quarantine, "RG_1.mp4").exists()).isTrue()
+    }
+
+    @Test
+    fun `a finished clip whose end never reached the disk is salvaged and keeps its row`() = runTest {
+        insert(salvageRow("RG_1.mp4", complete = true, startedAt = 1_000L))
+        File(storage.layout.recordings, "RG_1.mp4").writeBytes(fixture())
+        val id = insert(salvageRow("RG_2.mp4", complete = true, startedAt = 5_000L))
+        writeFixtureCut("RG_2.mp4")
+        platformWillRead("RG_2.mp4")
+
+        val report = reconciler.reconcile()
+
+        assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(1)
+        assertThat(report.notes.single()).contains("lost with the power")
+        val row = database.segments().byFileName("RG_2.mp4")!!
+        assertThat(row.id).isEqualTo(id)
+        assertThat(row.profileLabel).isEqualTo("test (recovered)")
+        assertThat(File(storage.layout.quarantine, "RG_2.mp4").exists()).isTrue()
+        assertThat(Mp4Inspector.hasWholeIndex(Mp4Inspector.topLevelBoxes(File(storage.layout.recordings, "RG_2.mp4")))).isTrue()
+    }
+
+    @Test
+    fun `a truncated file the index does not know about is salvaged with the settings of the clip nearest it`() = runTest {
+        insert(salvageRow("RG_0.mp4", complete = true, startedAt = 1_000L))
+        File(storage.layout.recordings, "RG_0.mp4").writeBytes(fixture())
+        writeFixtureCut("RG_lost.mp4")
+        platformWillRead("RG_lost.mp4")
+
+        val report = reconciler.reconcile()
+
+        assertWithMessage(report.toString()).that(report.salvaged).isEqualTo(1)
+        val row = database.segments().byFileName("RG_lost.mp4")!!
+        assertThat(row.isComplete).isTrue()
+        assertThat(row.profileLabel).isEqualTo("unknown (recovered)")
+        assertThat(row.codec).isEqualTo("video/avc")
+        assertThat(row.frameRate).isEqualTo(15)
+        assertThat(File(storage.layout.quarantine, "RG_lost.mp4").exists()).isTrue()
+    }
+
+    @Test
+    fun `a copy an interrupted salvage left behind is cleared`() = runTest {
+        insert(row("RG_1.mp4", complete = true, startedAt = 1_000L))
+        writePlayable("RG_1.mp4")
+        val leftover = File(storage.layout.recordings, "RG_2.mp4${Mp4Salvage.WORK_SUFFIX}").apply { writeBytes(ByteArray(100)) }
+
+        reconciler.reconcile()
+
+        assertThat(leftover.exists()).isFalse()
+        assertThat(File(storage.layout.recordings, "RG_1.mp4").exists()).isTrue()
+    }
+
     // ── Orphaned clips are recovered, not hidden ──────────────────────────────────────────
 
     @Test
@@ -336,6 +437,36 @@ class StorageReconcilerTest {
         profileLabel = "test",
         isComplete = complete,
     )
+
+    /** A row as the recorder writes it for the fixture clip's settings. */
+    private fun salvageRow(name: String, complete: Boolean, startedAt: Long) =
+        row(name, complete, startedAt).copy(widthPx = 160, heightPx = 120, frameRate = 15)
+
+    /** A real 4-second H.264 clip (see Mp4SalvageTest), complete with its index. */
+    private fun fixture(): ByteArray =
+        javaClass.classLoader!!.getResourceAsStream("salvage/h264_160x120_15fps.mp4")!!.use { it.readBytes() }
+
+    /**
+     * The fixture as a kill leaves it: everything up to its index, and the media box's size still
+     * a placeholder larger than the file.
+     */
+    private fun writeFixtureCut(name: String): ByteArray {
+        val whole = fixture()
+        val boxes = Mp4Inspector.topLevelBoxes(File(folder.root, "whole.mp4").apply { writeBytes(whole) })
+        val cut = whole.copyOf(boxes.first { it.type == "moov" }.offset.toInt())
+        val mdat = boxes.first { it.type == "mdat" }.offset.toInt()
+        byteArrayOf(0x3F, 0x3F, 0x3F, 0x3F).copyInto(cut, destinationOffset = mdat)
+        File(storage.layout.recordings, name).writeBytes(cut)
+        return cut
+    }
+
+    /** What the platform's reader will report for the copy salvage writes for [name]. */
+    private fun platformWillRead(name: String) {
+        val work = Mp4Salvage.workFileFor(File(storage.layout.recordings, name)).absolutePath
+        ShadowMediaMetadataRetriever.addMetadata(work, MediaMetadataRetriever.METADATA_KEY_DURATION, "3933")
+        ShadowMediaMetadataRetriever.addMetadata(work, MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH, "160")
+        ShadowMediaMetadataRetriever.addMetadata(work, MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT, "120")
+    }
 
     private fun writePlayable(name: String): File {
         val file = File(storage.layout.recordings, name)
