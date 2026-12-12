@@ -15,7 +15,7 @@
 ./gradlew :app:testDebugUnitTest
 ```
 
-**1,266 tests. 0 failures. 0 errors. 0 skipped.** About 50 seconds of test execution on a warm
+**1,297 tests. 0 failures. 0 errors. 0 skipped.** About 50 seconds of test execution on a warm
 build.
 
 | Suite | Tests | What it holds in place |
@@ -26,8 +26,8 @@ build.
 | `ThermalPolicyTest` | 27 | Immediate escalation, the 90 s de-escalation hold, single-step descent, signal priority, battery fallback only when nothing better exists; `High` keeping the resolution, only `Critical` changing it, and `Critical`'s one-minute clips |
 | `ProtectionPlannerTest` | 25 | Overlap-not-containment, boundary-straddling events claiming both segments, in-progress segments counting only to *now*, crash-interrupted recovery |
 | `PlaceRankingTest` | 14 | Which suburb, town or city a coordinate is named after, against the places decoded from the real archives around Canberra: the 3/8/20 km radii, population settling Canberra over Queanbeyan, towns never standing in for cities, duplicate collapse |
-| `StorageReconcilerTest` | 29 | **Robolectric**, real files and an in-memory Room database. An empty or unreadable recordings folder never empties the index; a missing chosen volume stops the pass; an interrupted clip is recovered or quarantined by what its file holds, and left alone when it is whole but unreadable; a finished clip with no index, or an index cut short, is quarantined and the one before it kept; a lost file is adopted, or left in place when whole but unreadable. Then the two phases: phase one copies nothing and keeps the waiting clips' rows; a quarantined clip holding real H.264 video is salvaged and keeps its row, one with sound is not; at most three per start; a process dying between the phases loses nothing; protection follows a clip that overlaps an interrupted event into quarantine; a clip protected while it is rebuilt stays protected, and one deleted meanwhile leaves no copy and no row |
-| `Mp4SalvageTest` | 24 | Rebuilding a clip that lost its index, on clips made with `ffmpeg`: from a donor or from in-band parameter sets, a cut inside the index, a torn last unit, zero padding; and every refusal — sound, unknown codec, no configuration, a donor of another size, under a second, bytes that do not parse, B-frames, no space, a borrowed configuration that decodes no frame — leaving nothing behind and never overwriting, including a file that takes the name while the clip is being rebuilt |
+| `StorageReconcilerTest` | 31 | **Robolectric**, real files and an in-memory Room database. An empty or unreadable recordings folder never empties the index; a missing chosen volume stops the pass; an interrupted clip is recovered or quarantined by what its file holds, and left alone when it is whole but unreadable; a finished clip with no index, or an index cut short, is quarantined and the one before it kept; a lost file is adopted, or left in place when whole but unreadable. Then the two phases: phase one copies nothing and keeps the waiting clips' rows; a quarantined clip holding real H.264 video is salvaged and keeps its row, one with sound is not; at most three per start; a process dying between the phases loses nothing; protection follows a clip that overlaps an interrupted event into quarantine; a clip protected while it is rebuilt stays protected, and one deleted meanwhile leaves no copy and no row |
+| `Mp4SalvageTest` | 25 | Rebuilding a clip that lost its index, on clips made with `ffmpeg`: from a donor or from in-band parameter sets, a cut inside the index, a torn last unit, zero padding; and every refusal — sound, unknown codec, no configuration, a donor of another size, under a second, bytes that do not parse, B-frames, no space, a borrowed configuration that decodes no frame — leaving nothing behind and never overwriting, including a file that takes the name while the clip is being rebuilt |
 | `StorageHygieneTest` | 24 | **Robolectric.** The loop deletes the first recorded clips even when the clock went backwards; new clip and track names never take one already on disk; quarantine ages out after two weeks counted from the move (with a marker where the restamp is refused), gives way only for what the loop could not free, and never takes the only copy of protected footage, including under a numbered name; emptying it by hand |
 | `QuarantineNameTest` | 6 | Numbered quarantine names lead back to the clip they came from, and markers are told apart from footage |
 | `StorageManagerWritingTest` | 3 | **Robolectric.** The clip being written is counted in the loop total and marked as being written until the recorder is done with it |
@@ -62,7 +62,7 @@ build.
 | `ForegroundServiceTypesTest` | 5 | The service claims location and microphone only with both the setting and the permission, so a declined permission can never stop recording |
 | `MapWorkBudgetTest` | 5 | The thermal and battery-safe map budgets really reduce map work: no animation when reduced, off screen when frozen |
 | `SessionJournalTest` | 10 | **Robolectric.** An interrupted session survives a process restart and produces exactly one resume prompt; a deliberate stop produces none; and an explicit Stop latch survives a restart, is independent of the interrupted-session flag, and clears on a manual start; a resume token works once and only for the journal that issued it |
-| `RecordingLifecyclePolicyTest` | 15 | The service stands down only when armed, idle and holding no wake lock, and never while parked; coming back to the app and vehicle power auto-start only when set up, enabled and not standing down after an explicit Stop or an active session; which stops re-arm auto-start, and when a screen that wakes with Roadguard on top counts as a return (no lock screen, or external power that was already there; never over a locked lock screen on battery, and never because power arrived while the screen was off); a cold launch already on power is not a connection; a resume needs the flag and a one-time token |
+| `RecordingLifecyclePolicyTest` | 21 | The service stands down only when armed, idle and holding no wake lock, and never while parked; coming back to the app and vehicle power auto-start only when set up, enabled and not standing down after an explicit Stop or an active session; which stops re-arm auto-start, and when a screen that wakes with Roadguard on top counts as a return (no lock screen, or external power that was already there; never over a locked lock screen on battery, and never because power arrived while the screen was off); a cold launch already on power is not a connection; a resume needs the flag and a one-time token |
 | `ScreenSaverPolicyTest` | 16 | The screen saver: nothing for thirty seconds without a touch, nothing unless frames are being written or while a dialog has focus, heat raising keep-bright to a dim, the black screen detaching the preview, swallowing the waking touch and moving its line each minute |
 | `RoadguardDestinationsTest` | 13 | Only the live screen, the recordings, the player and About open over the lock screen; a gated screen is entered only after an unlock, once; re-locking with a gated screen anywhere on the stack goes back to the live screen |
 | `MainScreenGatedActionsTest` | 6 | While locked, switching the microphone and retrying the map download wait for the unlock |
@@ -72,7 +72,7 @@ build.
 | `VideoOverlayChromeUiTest` | 16 | **Compose UI.** The display-only guarantee (§5) in both the caption and the accessibility description, and blocker messaging with and without an action |
 | `ScreenSaverUiTest` | 5 | **Compose UI.** The black overlay's line, a tap that wakes it pressing nothing underneath, the thermal banner, and the *Recording detail* and *While recording, dim the screen* rows |
 | `GalleryLockUiTest` | 24 | **Compose UI.** Over the lock screen, removing protection, sharing a clip or a track, opening a track and deleting a clip or a trip's clips each wait for an unlock and happen once, a cancelled unlock does nothing, and protecting and playing need none |
-| `StorageLockUiTest` | 10 | **Compose UI.** Unprotecting, deleting, *Free space now*, a new loop budget and emptying quarantine wait for an unlock, and so do choosing where to record, choosing a map region, downloading a map and removing one; pausing a download does not |
+| `StorageLockUiTest` | 21 | **Compose UI.** Unprotecting, deleting, *Free space now*, a new loop budget and emptying quarantine wait for an unlock, and so do choosing where to record, choosing a map region, downloading a map and removing one; pausing a download does not |
 | `SettingsRepositoryTest` | 12 | Round-tripping through DataStore, defaults, migration of absent keys |
 | `SettingsMigrationTest` | 6 | Existing installs: quality on Auto moves to Balanced, a resolution chosen by hand to "Highest detail"; an install that finished setup keeps its screen bright, a fresh one dims |
 | `SettingsWordingTest` | 2 | *Ask me* says it posts a notification; *Recording detail* states plate readability as an aim, not a result |
@@ -87,7 +87,7 @@ build.
 | `GalleryViewModelTest` | 5 | **Robolectric.** Clips with and without a trip are always listed, and a growing track is redrawn at most once a minute |
 | `PmtilesReaderTest` | 19 | PMTiles tile ids per the spec, tile coordinates, the header's stated coverage (and its absence), and reading tiles through root and leaf directories and run-length entries of a hand-built archive, then decoding its `places` layer; gzip bombs, over-long packed fields and over-large directories refused before they allocate |
 | `VectorTileDecoderTest` | 5 | Length checks that cannot overflow or loop |
-| `MapDownloaderTest` | 30 | The size ceiling (half again, at least 64 MiB, never overflowing), a server that lies about or announces too much, a stream that ends short keeping its partial file for a resume, a stale oversized partial discarded, and a pinned checksum still checked; resuming with `If-Range` against the saved validator, a republished file replacing the partial whole, a validator the client cannot send ignored; and HTTP 416 judged by the length it states — the finished download only when the partial file is exactly that long, otherwise fetched again once |
+| `MapDownloaderTest` | 39 | The size ceiling (half again, at least 64 MiB, never overflowing), a server that lies about or announces too much, a stream that ends short keeping its partial file for a resume, a stale oversized partial discarded, and a pinned checksum still checked; resuming with `If-Range` against the saved validator, a republished file replacing the partial whole, a validator the client cannot send ignored; and HTTP 416 judged by the length it states — the finished download only when the partial file is exactly that long, otherwise fetched again once |
 | `MapChooserTest` | 15 | Which of several installed maps is shown: the most detailed covering the vehicle, the deeper of two overlapping state boxes, no switch for a fix that merely brushes another map's edge, an immediate switch on leaving coverage, and the whole-country map with no position |
 | `GpxWriterTest` | 17 | The track is a valid GPX document before any point and after each one, reopens for appending, is repaired when reopened after being cut off mid-write (back to its last whole point), renames both `<name>` elements atomically, and streams back thinned for the route thumbnail — counting each multi-line point once and staying in order across a long track |
 | `TripNamingTest` | 9 | Suburbs by default, cities between cities, towns alone in the country, loops, unknown ends and the time-based fallback |
@@ -119,14 +119,14 @@ build.
 `PowerPolicy` and `RecoveryPolicy` import **nothing** from `android.*`. They take value types in and return value types
 out.
 
-That is the deliberate architectural choice that makes most of the 1,266 tests possible
+That is the deliberate architectural choice that makes most of the 1,297 tests possible
 without a device, and it means the questions a dashcam actually gets wrong — *when* does it delete, *when*
 does it reduce quality, *which* segments does an event protect, *is* that spike a collision — are
 all answered by code that is exhaustively exercised on every push.
 
 ## 3. Compose UI tests that run on the JVM
 
-153 of the 1,266 are real Compose UI tests: they compose the production composables, read the
+164 of the 1,297 are real Compose UI tests: they compose the production composables, read the
 semantics tree, and perform clicks. They live in `src/test` under Robolectric rather than in
 `src/androidTest`, which is a deliberate trade:
 

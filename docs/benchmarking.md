@@ -15,7 +15,7 @@
 
 | Metric | Value |
 | --- | --- |
-| Unit test suite | **1,266 tests, 0 failures, 0 errors, 0 skipped**, of which 153 are Compose UI tests run on the JVM |
+| Unit test suite | **1,297 tests, 0 failures, 0 errors, 0 skipped**, of which 164 are Compose UI tests run on the JVM |
 | Unit test wall clock | ~31 s of test execution (warm Gradle, configuration cache hit) |
 | Debug APK | 83,986,408 bytes (80.1 MiB) |
 | Release APK | 38,408,961 bytes (36.6 MiB) |

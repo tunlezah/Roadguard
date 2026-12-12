@@ -35,7 +35,7 @@ else.
 ```bash
 ./gradlew :app:assembleDebug          # debug APK
 ./gradlew :app:assembleRelease        # release APK (minified, resource-shrunk)
-./gradlew :app:testDebugUnitTest      # 1,266 JVM tests, including 153 Compose UI tests
+./gradlew :app:testDebugUnitTest      # 1,297 JVM tests, including 164 Compose UI tests
 ./gradlew :app:lintDebug              # Android Lint, abortOnError = true
 ./gradlew :app:lintVitalRelease       # the release-blocking lint subset
 ```
@@ -249,7 +249,7 @@ Reproduced from a clean invocation of the commands in §2 in this environment:
 
 | | |
 | --- | --- |
-| Unit tests | **1,266 tests, 0 failures, 0 errors, 0 skipped** |
+| Unit tests | **1,297 tests, 0 failures, 0 errors, 0 skipped** |
 | Lint | clean against the baseline in §10 |
 | Debug APK | builds; `apksigner verify` passes |
 | Release APK | builds; `apksigner verify` passes |

@@ -16,7 +16,7 @@ import kotlin.math.abs
 /**
  * Brings the index and the filesystem back into agreement, once, at start-up.
  *
- * Roadguard assumes the last run ended badly, because sooner or later it did. Nine things can be
+ * Roadguard assumes the last run ended badly, because sooner or later it did. Ten things can be
  * out of step, and each has a defined repair:
  *
  * | Situation | Cause | Repair |
