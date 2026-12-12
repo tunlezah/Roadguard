@@ -167,8 +167,15 @@ class PmtilesReader private constructor(
 
         private fun parseDirectory(bytes: ByteArray): List<Entry> {
             val reader = VarintReader(bytes)
-            val count = reader.next().toInt()
-            if (count < 0 || count > MAX_DIRECTORY_ENTRIES) throw IOException("implausible directory size $count")
+            val declared = reader.next()
+            // Every entry is four varints of at least one byte each, so a directory of n entries
+            // occupies at least 4n bytes. A count above bytes.size / 4 is therefore impossible for
+            // a real directory, and refusing it first means a few hostile bytes cannot claim the
+            // absolute cap below and make the arrays that follow be allocated.
+            if (declared < 0 || declared > bytes.size / 4 || declared > MAX_DIRECTORY_ENTRIES) {
+                throw IOException("implausible directory size $declared")
+            }
+            val count = declared.toInt()
             val ids = LongArray(count)
             var last = 0L
             for (i in 0 until count) {
@@ -185,7 +192,13 @@ class PmtilesReader private constructor(
             return List(count) { i -> Entry(ids[i], runs[i], lengths[i], offsets[i]) }
         }
 
-        private const val MAX_DIRECTORY_ENTRIES = 4_000_000
+        /**
+         * The most entries one directory may hold. Each entry costs four longs and an object, so
+         * this bounds the allocation to the order of 75 MB. Real leaf directories hold thousands to
+         * tens of thousands of entries (the PMTiles writer splits them to stay small), so a million
+         * is far beyond anything legitimate. Reasoned from the format, not measured.
+         */
+        private const val MAX_DIRECTORY_ENTRIES = 1_000_000
 
         /**
          * The entry covering [tileId], or null.

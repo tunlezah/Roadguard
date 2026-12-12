@@ -35,6 +35,20 @@ object VectorTileDecoder {
     private const val VALUE_SINT = 6
     private const val VALUE_BOOL = 7
 
+    /**
+     * The most values one packed field (a feature's tags or geometry) may hold.
+     *
+     * Each byte of a packed field can be a whole varint, and inflation allows a block of up to
+     * 64 MiB, so without a cap one hostile field could become 64 million boxed `Long`s. The decoder
+     * only ever unpacks features of the `places` layer, which are points: a point's geometry is
+     * three values (one MoveTo and a coordinate pair) and its tags are two per attribute -- a few
+     * hundred at most, even for a city with its name in dozens of languages. Even a line or polygon,
+     * which this decoder never needs, has at most a few tens of thousands of geometry values in a
+     * real tile. 65,536 is far above all of these, and at most about a megabyte and a half of boxed
+     * values. Reasoned from the schema and the call sites, not measured.
+     */
+    const val MAX_PACKED_VALUES = 65_536
+
     private const val GEOMETRY_POINT = 1
     private const val COMMAND_MOVE_TO = 1
     private const val DEFAULT_EXTENT = 4096
@@ -224,8 +238,18 @@ object VectorTileDecoder {
 
         fun readPackedVarints(): List<Long> {
             val (start, stop) = readLengthDelimited()
+            // Counted before anything is allocated: every varint ends at the one byte of it whose
+            // top bit is clear, so this is exact for well-formed input, and a truncated last value
+            // is still caught by readVarint below.
+            var count = 0
+            for (i in start until stop) {
+                if (bytes[i].toInt() and 0x80 == 0) count++
+            }
+            if (count > MAX_PACKED_VALUES) {
+                throw IOException("packed field of $count values exceeds $MAX_PACKED_VALUES")
+            }
             val inner = ProtoReader(bytes, start, stop)
-            val out = mutableListOf<Long>()
+            val out = ArrayList<Long>(count)
             while (inner.hasMore()) out += inner.readVarint()
             return out
         }
