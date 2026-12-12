@@ -299,6 +299,27 @@ class Mp4SalvageTest {
     }
 
     @Test
+    fun `a file that takes the target name while the clip is rebuilt is never overwritten`() {
+        val source = cut()
+        val before = source.readBytes()
+        val target = File(folder.root, "out/rebuilt.mp4")
+
+        // The final check runs after the copy is written and before it is moved into place: the
+        // moment a live clip taking the same name would be overwritten.
+        val outcome = salvage(
+            source,
+            target = target,
+            validate = { work -> target.writeText("live clip"); readBack(work) },
+        )
+
+        assertThat((outcome as Mp4Salvage.Outcome.Refused).reason)
+            .isEqualTo("a file of that name appeared while the clip was being rebuilt")
+        assertThat(target.readText()).isEqualTo("live clip")
+        assertThat(Mp4Salvage.workFileFor(target).exists()).isFalse()
+        assertThat(source.readBytes()).isEqualTo(before)
+    }
+
+    @Test
     fun `a file that still has its index is not touched`() =
         assertRefused(write("whole.mp4", whole), spec, "already has an index")
 

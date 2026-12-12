@@ -289,6 +289,10 @@ object Mp4Salvage {
             refuse("the rebuilt clip could not be decoded with the borrowed configuration")
         }
 
+        // Looked at again: the copy took seconds, the recorder may be running beside it, and a
+        // rename replaces whatever has the name. The name was free above, but a live clip that
+        // took it meanwhile would be overwritten.
+        if (target.exists()) refuse("a file of that name appeared while the clip was being rebuilt")
         if (!work.renameTo(target)) refuse("could not move the rebuilt clip into place")
         return Outcome.Salvaged(
             file = target,
