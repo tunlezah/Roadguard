@@ -48,15 +48,31 @@ object ServiceStandDown {
  * A dashcam's activity routinely outlives a drive: the phone sleeps in the cradle, the parked watch
  * ends the session, and the next morning the driver comes back to the same activity. Auto-start
  * that fired once per activity instance did nothing for a driver who had switched to another app
- * in between, and one who trusted it drove off unrecorded. So each return to the foreground is
- * considered once, and power that arrived while the app was in the background, or while the screen
- * was off, counts as a connection when the app is next on screen. Neither can stack a second
- * session: the recorder ignores a start while one is running.
+ * in between, and one who trusted it drove off unrecorded. So auto-start on open is considered once
+ * per return, and a return is any of these:
  *
- * A screen that went to sleep and woke again with Roadguard still on top is not a return, though:
- * unlocking straight back into Roadguard does not start recording by the open-app rule. Power
- * connected in the meantime still does, when the power setting says to start recording
- * ([rearmsWhenStopped]).
+ * 1. A new activity instance: a cold open, or one recreated after the process died.
+ * 2. The activity stopped with the screen still on ([rearmsWhenStopped]): another app or the home
+ *    screen covered Roadguard, and the driver has come back to it.
+ * 3. The phone is unlocked while the activity exists. Unlocking is the driver deliberately coming
+ *    back to the phone.
+ * 4. The screen wakes with Roadguard still on top, and either no lock screen is showing or the
+ *    phone is on external power that was not newly connected while the screen was off
+ *    ([wakeCountsAsReturn]). With no lock screen there is nothing to unlock, so waking is all that
+ *    coming back can mean; and a phone in its cradle on permanent power, woken by the power key, is
+ *    a driver about to drive, where a start nobody wanted costs no battery.
+ *
+ * What is not a return is the screen merely lighting up over a lock screen that is still locked,
+ * on battery or with the plug state not yet known: a notification in a pocket. If that counted,
+ * then after a stop Roadguard made by policy -- "stop when power disconnects", or the end of the
+ * parked watch, neither of which sets the Stop latch -- every screen wake would start a new
+ * recording on battery. Power connected while the screen was off is not a return by this rule
+ * either: it is the separate power-connected trigger, which follows the "When power is connected"
+ * setting, and counting the wake it caused would record for a driver who chose "Ask me" or "Do
+ * nothing". Power that arrived while the app was in the background, or while the screen was off,
+ * counts as a connection by that trigger when the app is next on screen.
+ *
+ * None of these can stack a second session: the recorder ignores a start while one is running.
  */
 object AutoStartPolicy {
 
@@ -70,14 +86,41 @@ object AutoStartPolicy {
      * battery. A notification lighting the screen is enough for that, and it defeats the driver's
      * own power setting.
      *
-     * So only a stop with the screen still on re-arms: by the time the activity is stopped for a
-     * screen that is going to sleep, the screen is no longer interactive, whereas another app or
-     * the home screen covering Roadguard leaves it interactive. Power that arrives while the screen
-     * is off is a separate trigger and is still acted on when the screen wakes.
+     * So only a stop with the screen still on re-arms by itself: by the time the activity is
+     * stopped for a screen that is going to sleep, the screen is no longer interactive, whereas
+     * another app or the home screen covering Roadguard leaves it interactive. Whether the wake that
+     * follows a stop with the screen off is a return is decided when it happens, by
+     * [wakeCountsAsReturn], and an unlock re-arms whatever this said. Power that arrives while the
+     * screen is off is a separate trigger and is still acted on when the screen wakes.
      *
      * @param screenInteractive `PowerManager.isInteractive` as the activity is stopped.
      */
     fun rearmsWhenStopped(screenInteractive: Boolean): Boolean = screenInteractive
+
+    /**
+     * Whether the screen waking with Roadguard still on top -- a start that follows a stop made
+     * with the screen off -- is a return to the app.
+     *
+     * It is when no lock screen is showing, because then there is nothing to unlock and waking is
+     * the only way to come back; and when the phone is on external power that was already there,
+     * because a phone in its cradle on permanent power woken by its driver is about to drive, and a
+     * start on external power costs no battery. It is not when the lock screen is still locked and
+     * the phone is on battery or its plug state is unknown: that is the screen lighting up in a
+     * pocket. Nor does power that was newly connected while the screen was off make the wake count:
+     * that connection is handled by the power-connected trigger according to its own setting, and
+     * counting the wake it caused would override a driver who chose "Ask me" or "Do nothing".
+     *
+     * @param keyguardShowing `KeyguardManager.isKeyguardLocked`; the caller passes true when it
+     *   cannot tell, which is the direction that does not start recording.
+     * @param onExternalPower whether the phone is on external power, or null while the plug state
+     *   is not known yet, which does not count.
+     * @param powerConnectedWhileAway power was newly connected while the screen was off.
+     */
+    fun wakeCountsAsReturn(
+        keyguardShowing: Boolean,
+        onExternalPower: Boolean?,
+        powerConnectedWhileAway: Boolean,
+    ): Boolean = !keyguardShowing || (onExternalPower == true && !powerConnectedWhileAway)
 
     /** Whether bringing the app to the foreground should start recording. */
     fun shouldAutoStartOnOpen(

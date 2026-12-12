@@ -245,8 +245,80 @@ class RecordingLifecyclePolicyTest {
     fun `only a stop with the screen still on re-arms auto-start`() {
         // Another app or the home screen covered Roadguard: the driver left, and coming back counts.
         assertThat(AutoStartPolicy.rearmsWhenStopped(screenInteractive = true)).isTrue()
-        // The screen went to sleep with Roadguard on top, over the lock screen: waking it is not a
-        // return, so a stop the power policy made is not undone by the next screen wake.
+        // The screen went to sleep with Roadguard on top: the stop alone does not re-arm. Whether
+        // the wake that follows is a return is wakeCountsAsReturn's decision, below.
         assertThat(AutoStartPolicy.rearmsWhenStopped(screenInteractive = false)).isFalse()
+    }
+
+    // ── AutoStartPolicy: the screen waking with Roadguard on top ─────────────────────────
+
+    @Test
+    fun `of all twelve combinations, a wake counts as a return in exactly these rows`() {
+        // Every combination of keyguard showing, plug state (on power, on battery, unknown) and
+        // power newly connected while the screen was off, with the rows that count spelled out.
+        val returns = mutableListOf<Triple<Boolean, Boolean?, Boolean>>()
+        for (keyguardShowing in listOf(false, true)) {
+            for (onExternalPower in listOf(true, false, null)) {
+                for (connectedWhileAway in listOf(false, true)) {
+                    if (AutoStartPolicy.wakeCountsAsReturn(keyguardShowing, onExternalPower, connectedWhileAway)) {
+                        returns += Triple(keyguardShowing, onExternalPower, connectedWhileAway)
+                    }
+                }
+            }
+        }
+        assertThat(returns).containsExactly(
+            // No lock screen showing: every plug state, connected while away or not.
+            Triple(false, true, false),
+            Triple(false, true, true),
+            Triple(false, false, false),
+            Triple(false, false, true),
+            Triple(false, null, false),
+            Triple(false, null, true),
+            // Locked: only power that was already there.
+            Triple(true, true, false),
+        )
+    }
+
+    @Test
+    fun `a phone in its cradle on permanent power, woken in the morning, is a return`() {
+        // The regression this rule exists for: the phone slept in the cradle overnight with
+        // Roadguard on top, and the driver wakes it over a locked lock screen to drive off.
+        assertThat(
+            AutoStartPolicy.wakeCountsAsReturn(keyguardShowing = true, onExternalPower = true, powerConnectedWhileAway = false),
+        ).isTrue()
+    }
+
+    @Test
+    fun `on battery, a screen lighting up over a locked lock screen is not a return`() {
+        // The pocket case: after a stop made by policy, a notification lighting the screen must
+        // not start a new recording on battery.
+        assertThat(
+            AutoStartPolicy.wakeCountsAsReturn(keyguardShowing = true, onExternalPower = false, powerConnectedWhileAway = false),
+        ).isFalse()
+    }
+
+    @Test
+    fun `power that arrived while the screen was off does not make the wake a return`() {
+        // That connection is the power-connected trigger's, under its own setting; counting the wake
+        // it caused would record for a driver who chose "Ask me" or "Do nothing".
+        assertThat(
+            AutoStartPolicy.wakeCountsAsReturn(keyguardShowing = true, onExternalPower = true, powerConnectedWhileAway = true),
+        ).isFalse()
+    }
+
+    @Test
+    fun `with no lock screen showing, waking the screen is a return`() {
+        // Nothing to unlock, so waking is all that coming back can mean.
+        assertThat(
+            AutoStartPolicy.wakeCountsAsReturn(keyguardShowing = false, onExternalPower = false, powerConnectedWhileAway = false),
+        ).isTrue()
+    }
+
+    @Test
+    fun `an unknown plug state over a locked lock screen is not a return`() {
+        // No battery broadcast yet is no evidence of power, so it must not count as being on it.
+        assertThat(
+            AutoStartPolicy.wakeCountsAsReturn(keyguardShowing = true, onExternalPower = null, powerConnectedWhileAway = false),
+        ).isFalse()
     }
 }
