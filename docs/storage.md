@@ -249,5 +249,5 @@ those figures are calculated, not measured on the target hardware.
 | A trip and its GPX track are removed only once its last clip is gone, never while recording | **Implemented and reviewed;** the pruning runs inside the same cleanup and delete paths as the footage, and needs a real Room database to test end to end |
 | Protected segments are never cleanup candidates | **Verified** — unit tested |
 | Reconciler repair table | **Implemented and reviewed; not covered by an end-to-end test.** Reconciliation needs a real filesystem and a real Room database, which is an instrumentation test — see `docs/testing.md` |
-| Behaviour when a microSD card is physically removed mid-recording | **Not verified.** No device was available |
-| Sustained write behaviour on low-end eMMC over hours | **Not verified.** No device was available |
+| Behaviour when a microSD card is physically removed mid-recording | **No recorded test result.** Roadguard has recorded real drives on phones, but no test of pulling a card mid-recording has been written down |
+| Sustained write behaviour on low-end eMMC over hours | **No recorded measurement.** Roadguard has recorded real drives on phones, but no write-rate or timing figure from them has been written down |

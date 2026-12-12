@@ -159,10 +159,11 @@ thresholds, and the dashcam feature survey (whose product conclusions are replac
 
 ## 5. What research could not answer, and nothing else can
 
-No physical device and no emulator were available. So every question of the form "how does this
-actually behave on a phone" is open: sustained thermal behaviour, real bitrates, the rollover
-gap in milliseconds, battery drain, map frame rate, GNSS time-to-first-fix, and whether the
-event thresholds fire correctly in a real car.
+Research cannot say how the app actually behaves on a phone, and although Roadguard has since
+been installed on real phones and driven with many times, no instrumented measurement from those
+drives has been recorded. So every question of that form still has no recorded answer: sustained
+thermal behaviour, real bitrates, the rollover gap in milliseconds, battery drain, map frame
+rate, GNSS time-to-first-fix, and whether the event thresholds fire correctly in a real car.
 
 [`docs/benchmarking.md`](benchmarking.md) §4 lists those gaps explicitly and §5 is the procedure
 for closing them. No figure has been invented to fill any of them.

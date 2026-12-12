@@ -134,8 +134,9 @@ reached later and less often, and 4K available manually with a real chance of su
 The OLED panel is why an **OLED-black theme** exists as a distinct option from Dark: true black
 costs no backlight on OLED, which matters for an app that runs for hours.
 
-> **Neither expectation has been verified.** No physical device was available. Both are
-> predictions from published specifications and from the scoring table in §2. The Diagnostics
+> **Neither expectation has a recorded result.** No Diagnostics reading from either phone has
+> been written down. Both are predictions from published specifications and from the scoring
+> table in §2. The Diagnostics
 > screen on a real device will say what actually happened, and that is the figure to trust.
 
 ## 5. Calibration a maintainer with hardware should do
@@ -171,5 +172,5 @@ Every probe can fail, and none of them failing is allowed to stop a recording.
 | The scoring table produces the intended tier for every combination, including the two vetoes | **Verified** — `DeviceTierScorerTest`, 16 JVM tests, passing |
 | Profile selection honours tier, thermal step-down, camera support, encoder support and frame-rate caps in the right order | **Verified** — `RecordingProfileSelectorTest`, 44 JVM tests, passing |
 | No code path branches on a device model name | **Verified** by inspection — `grep -rn "moto\|Moto\|G04\|Unisoc\|Dimensity" app/src/main/java/` returns only comments and KDoc |
-| The Moto G04 lands in `Baseline` and the Edge 60 Fusion in `Capable` | **Not verified.** Prediction from published specifications; no device was available |
+| The Moto G04 lands in `Baseline` and the Edge 60 Fusion in `Capable` | **No recorded result.** Prediction from published specifications; no Diagnostics reading from either phone has been written down |
 | The thresholds in §2 are the right ones | **Not verified.** Reasoned starting points — see §5 |

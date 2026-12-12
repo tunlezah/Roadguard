@@ -366,7 +366,7 @@ starting a new file that begins with a fresh keyframe. Roadguard uses the minimu
 CameraX offers (`stop()` then an immediate `start()`, which the `Recorder` queues until the
 previous file is closed), but the gap is a property of the encoder, not of the app.
 
-**The gap has not been measured on hardware.** No device was available. See `docs/testing.md`.
+**The gap has no recorded measurement.** No timing of it on a phone has been written down. See `docs/testing.md`.
 
 ---
 

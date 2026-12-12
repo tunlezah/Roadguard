@@ -178,5 +178,5 @@ without going back to the list.
 | The gap rule groups and continues trips as described | **Verified**, `TripAssemblerTest` |
 | The GPX file is valid after every append, reopens, renames and reads back | **Verified**, `GpxWriterTest` |
 | The 1→2 migration matches the exported schema and keeps existing clips | **Verified**, `RoadguardMigrationTest` |
-| CoMaps and Organic Maps declare GPX view filters | **Verified** by reading their manifests; **not verified** on a phone, like every other share path in this app |
-| A trip is recorded, named and opened end to end on a device | **Not verified.** No device was available |
+| CoMaps and Organic Maps declare GPX view filters | **Verified** by reading their manifests; **no recorded test** on a phone, like every other share path in this app |
+| A trip is recorded, named and opened end to end on a device | **No recorded test result.** Roadguard has recorded real drives on phones, but no end-to-end test of a trip being named and opened has been written down |

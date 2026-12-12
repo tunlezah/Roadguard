@@ -25,12 +25,13 @@ It has no accounts, no cloud, no analytics and no telemetry. Everything stays on
 | **Offline map** | Whole of Australia, installed automatically on first run |
 | **Licence** | See [Licensing](#licensing) |
 
-> ### Status: complete and building; **never run on a device**
+> ### Status: complete, building, and in use on real phones
 >
 > The application is fully implemented, 919 automated tests pass, Android Lint is clean and both
-> APKs build and verify. **It has never been installed on a phone or an emulator** — no device was
-> available. So there are no screenshots, no measured benchmarks and no physical thermal
-> validation, and this README does not pretend otherwise. [What is and is not
+> APKs build and verify. The owner has installed it on real phones and driven with it, many
+> times. What does not exist is a written record of it: there are no
+> screenshots in this repository, no recorded benchmarks and no recorded thermal validation, and
+> this README does not pretend otherwise. [What is and is not
 > verified](#what-is-and-is-not-verified) is the honest summary; `docs/testing.md` §5 is the
 > detailed one.
 
@@ -213,19 +214,21 @@ can actually sideload. See [`docs/build.md`](docs/build.md).
 | Offline map archives | all eight published packages verified: PMTiles v3, `mvt`, clustered, and every source-layer the style draws present in each |
 | No telemetry dependencies | asserted by CI on every push |
 
-**Not verified, because no device or emulator was available:**
+**Exercised in real use, but with no recorded measurement:**
 
-- The app has **never been launched**. Not one frame has been recorded.
-- No measured bitrate, storage rate, battery drain, frame rate or rollover gap. Every figure in
+The app has been installed on real phones and driven with many times. No instrumented figure
+from those drives has been written down, so none is claimed here:
+
+- No recorded bitrate, storage rate, battery drain, frame rate or rollover gap. Every figure in
   `docs/benchmarking.md` is arithmetic or a build-machine measurement, and is labelled as such.
-- **No physical thermal validation.** The thermal harness is explicitly simulated, and everything
+- **No recorded thermal validation.** The thermal harness is explicitly simulated, and everything
   it produces is tagged `[simulated]` all the way to the exported report.
-- No drive traces, so the event-detection thresholds are reasoned starting points, not
+- No recorded drive traces, so the event-detection thresholds are reasoned starting points, not
   measurements.
 - No instrumentation tests exist; the opt-in emulator CI job currently has nothing to run.
-- The location reminder chime has never been heard: its timing, audio focus and routing on a
-  real phone with the screen off are untested (`docs/testing.md` §5.7).
-- **No screenshots**, because fabricating one would be a lie about the product.
+- The location reminder chime's timing, audio focus and routing on a real phone with the screen
+  off have no recorded test result (`docs/testing.md` §5.7).
+- **No screenshots** in this repository yet; a fabricated one would be a lie about the product.
 
 The offline map now installs itself on first run from published archives, with no manual step. See
 [`docs/offline-maps.md`](docs/offline-maps.md).

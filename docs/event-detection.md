@@ -215,8 +215,8 @@ saying "keep this", and that judgement outranks any classifier.
 | Every stage behaves as specified — windowing, feature extraction, each discriminator, the confidence arithmetic, the cooldown | **Verified** — `ImpactDetectorTest`, 19 JVM tests, passing |
 | Synthetic traces (pothole, speed bump, handling, braking, impact) classify as intended | **Verified** — `SensorTraceTest`, 16 JVM tests, passing |
 | Boundary-straddling events protect both segments; in-progress segments count only to *now*; crash-interrupted events are recoverable | **Verified** — `ProtectionPlannerTest`, 25 JVM tests, passing |
-| The thresholds are right for a real vehicle | **Not verified.** No vehicle, no phone, no drive traces. This is reasoning |
-| Detection latency and protection under a real impact | **Not verified.** No device was available |
+| The thresholds are right for a real vehicle | **Not verified.** No recorded drive traces. This is reasoning |
+| Detection latency and protection under a real impact | **No recorded measurement.** No detection latency has been measured and no result under a real impact has been written down |
 | The brake indicator engages, escalates, holds, releases and expires as specified, across normal and thermally degraded fix rates | **Verified** — `BrakeDetectorTest`, 20 JVM tests, passing |
 | The brake LED participates in the overlay's no-overlap guarantee and obeys the GPS overlay gates | **Verified** — `OverlayLayoutTest`, `OverlayComposerTest`, passing |
 | The brake thresholds are right for a real vehicle | **Not verified**, same as every threshold above |

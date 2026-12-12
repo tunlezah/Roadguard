@@ -9,8 +9,9 @@ Roadguard treats this as a first-class subsystem with its own engine, its own po
 its own test harness, rather than as a few `if (hot)` checks.
 
 > **Validation status, stated up front.** No Roadguard thermal figure in this document or in
-> the app has been measured on a physical Motorola Moto G04, a Motorola Edge 60 Fusion, or any
-> other phone. No physical device was available. Every threshold is a reasoned starting point;
+> the app has a recorded measurement from a physical Motorola Moto G04, a Motorola Edge 60
+> Fusion, or any other phone. Roadguard has been driven with on real phones, but no thermal
+> reading from those drives has been written down. Every threshold is a reasoned starting point;
 > every number the app displays carries a provenance tag; and §7 below is the procedure for
 > replacing reasoning with measurement. See also `docs/testing.md`.
 
@@ -200,7 +201,7 @@ matters; a bench at 22 °C proves nothing.
 | --- | --- |
 | The ladder escalates and de-escalates as specified, including the 90 s hold and single-step descent | **Verified** — `ThermalPolicyTest`, 25 JVM tests, passing |
 | Battery temperature is ignored when a platform signal exists | **Verified** — unit tested |
-| A thermal change never rebinds the camera outside a segment boundary | **Verified in policy** — `SegmentPlannerTest` and `ThermalPlan.requiresRebindFrom`; **not verified on hardware** |
+| A thermal change never rebinds the camera outside a segment boundary | **Verified in policy** — `SegmentPlannerTest` and `ThermalPlan.requiresRebindFrom`; **no recorded test on a phone** |
 | Simulated values are tagged as simulated everywhere they surface | **Verified** by code inspection and by the provenance type |
-| The thresholds are correct for a Moto G04 in an Australian summer | **Not verified.** No device was available. This is reasoning, not measurement |
-| Recording survives `Critical` on real hardware | **Not verified.** No device was available |
+| The thresholds are correct for a Moto G04 in an Australian summer | **No recorded measurement.** This is reasoning, not measurement |
+| Recording survives `Critical` on real hardware | **No recorded test result.** Roadguard has been driven with on real phones, but no record says whether any drive reached `Critical` |

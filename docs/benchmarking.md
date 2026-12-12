@@ -2,8 +2,9 @@
 
 > **Read this first.** Every performance figure in this document is either (a) something
 > measured on the **build machine** — an x86-64 Linux container — or (b) **arithmetic**. None of
-> it was measured on a Motorola Moto G04, a Motorola Edge 60 Fusion, an Android emulator, or any
-> phone. No physical device was available during this work.
+> it is a recorded measurement from a Motorola Moto G04, a Motorola Edge 60 Fusion, an Android
+> emulator, or any phone. Roadguard has been driven with on real phones, but no figure from those
+> drives has been written down.
 >
 > Nothing here is presented as device performance. §5 is the procedure for producing real
 > figures, and the tables that need them say so.
@@ -80,14 +81,14 @@ measurements.
 `docs/device-profiles.md` §5 lists the on-device figures needed to calibrate the probe
 properly.
 
-## 4. Figures that are asserted nowhere, because they were not measured
+## 4. Figures that are asserted nowhere, because no measurement of them was recorded
 
 For completeness — these are the numbers a benchmarking document would normally contain, and
 Roadguard has none of them:
 
 * time from cold app launch to first recorded frame;
 * the segment-rollover gap (the encoder must stop and the next segment needs a fresh keyframe,
-  so the gap is non-zero; **how** non-zero is unmeasured);
+  so the gap is non-zero; **how** non-zero has no recorded measurement);
 * frames dropped per hour, at any profile, on any device;
 * battery drain per hour, screen on or off;
 * map frame rate on a Mali-G57 MP1, at any of the four `MapWorkBudget` levels;
@@ -148,7 +149,7 @@ commit as the measurements**, so a future reader can see what the number is base
 | | |
 | --- | --- |
 | Any figure presented as device performance? | **No** |
-| Any figure measured on a phone or emulator? | **No** — none was available |
+| Any recorded measurement from a phone or emulator? | **No** — the app runs on real phones, but no figure from them has been recorded |
 | Calculated figures labelled as calculated? | **Yes** — §2 |
 | Build-machine figures labelled as such? | **Yes** — §1, §3 |
 | Missing measurements listed rather than estimated? | **Yes** — §4 |
